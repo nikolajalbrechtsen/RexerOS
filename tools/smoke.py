@@ -154,11 +154,13 @@ async def test_apps(c):
 
 
 async def test_catalog(c):
-    """Install every app, open its page, and remove it. Must run where the apps VM can be reached."""
+    """Install every app, or those in ONLY=a,b, open its page, and remove it.
+
+    Must run where the apps VM can be reached."""
     state, bad = await c.call("GET", "/apps"), []
     for item in state["catalog"]:
         name = item["id"]
-        if name in [a["id"] for a in state["installed"]]:
+        if name in [a["id"] for a in state["installed"]] or name not in os.environ.get("ONLY", name).split(","):
             continue
         begun = time.monotonic()
         try:
