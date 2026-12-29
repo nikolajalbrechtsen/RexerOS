@@ -1,0 +1,20 @@
+{
+  "name": "Nextcloud",
+  "description": "Files, calendar and contacts",
+  "category": "Files",
+  "icon": "cloud",
+  "settings": [
+    {
+      "key": "WEB_PORT",
+      "type": "port",
+      "label": "Web port",
+      "default": 8080
+    },
+    {
+      "key": "DB_PASSWORD",
+      "type": "secret",
+      "label": "DB_PASSWORD"
+    }
+  ],
+  "port_setting": "WEB_PORT"
+}

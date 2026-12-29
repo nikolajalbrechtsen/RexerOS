@@ -1,0 +1,22 @@
+{
+  "name": "Immich",
+  "description": "Photo and video backup",
+  "category": "Media",
+  "icon": "photo",
+  "memory": 4096,
+  "settings": [
+    {
+      "key": "WEB_PORT",
+      "type": "port",
+      "label": "Web port",
+      "default": 2283
+    },
+    {
+      "key": "DB_PASSWORD",
+      "type": "secret",
+      "label": "DB_PASSWORD"
+    }
+  ],
+  "note": "Needs at least 4 GB of memory in the apps VM.",
+  "port_setting": "WEB_PORT"
+}

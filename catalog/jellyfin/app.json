@@ -1,0 +1,16 @@
+{
+  "name": "Jellyfin",
+  "description": "Media server for films, series and music",
+  "category": "Media",
+  "icon": "movie",
+  "settings": [
+    {
+      "key": "WEB_PORT",
+      "type": "port",
+      "label": "Web port",
+      "default": 8096
+    }
+  ],
+  "note": "Put media files in /opt/apps/jellyfin/media on the apps VM.",
+  "port_setting": "WEB_PORT"
+}

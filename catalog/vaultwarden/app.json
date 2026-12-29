@@ -1,0 +1,18 @@
+{
+  "name": "Vaultwarden",
+  "description": "Password vault for Bitwarden apps",
+  "category": "Security",
+  "icon": "key",
+  "scheme": "https",
+  "tls": true,
+  "settings": [
+    {
+      "key": "WEB_PORT",
+      "type": "port",
+      "label": "Web port",
+      "default": 8443
+    }
+  ],
+  "note": "Uses its own certificate, so your browser warns the first time.",
+  "port_setting": "WEB_PORT"
+}

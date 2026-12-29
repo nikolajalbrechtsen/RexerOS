@@ -1,0 +1,17 @@
+[Unit]
+Description=RexerOS dashboard and API
+After=network-online.target libvirtd.service libvirtd.socket
+Wants=network-online.target libvirtd.socket
+ConditionKernelCommandLine=!boot=live
+
+[Service]
+Environment=PYTHONPATH=/usr/lib/rexeros PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m rexeros.server
+Restart=on-failure
+RestartSec=3
+RuntimeDirectory=rexeros
+RuntimeDirectoryMode=0700
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target

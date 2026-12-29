@@ -1,0 +1,16 @@
+{
+  "name": "Home Assistant",
+  "description": "Smart home control",
+  "category": "Home",
+  "icon": "home",
+  "settings": [
+    {
+      "key": "WEB_PORT",
+      "type": "port",
+      "label": "Web port",
+      "default": 8123
+    }
+  ],
+  "note": "Devices found by network broadcast need a dedicated Home Assistant VM.",
+  "port_setting": "WEB_PORT"
+}

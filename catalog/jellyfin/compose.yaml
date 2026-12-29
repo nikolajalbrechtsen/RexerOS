@@ -1,0 +1,7 @@
+services:
+  jellyfin:
+    image: jellyfin/jellyfin:10
+    restart: unless-stopped
+    ports: ["${WEB_PORT}:8096"]
+    volumes: ["config:/config", "cache:/cache", "./media:/media"]
+volumes: {config: {}, cache: {}}

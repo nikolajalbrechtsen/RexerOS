@@ -1,0 +1,21 @@
+{
+  "name": "Grafana",
+  "description": "Dashboards and graphs",
+  "category": "Monitoring",
+  "icon": "chart-line",
+  "settings": [
+    {
+      "key": "WEB_PORT",
+      "type": "port",
+      "label": "Web port",
+      "default": 3002
+    },
+    {
+      "key": "ADMIN_PASSWORD",
+      "type": "secret",
+      "label": "ADMIN_PASSWORD"
+    }
+  ],
+  "note": "Sign in as admin.",
+  "port_setting": "WEB_PORT"
+}

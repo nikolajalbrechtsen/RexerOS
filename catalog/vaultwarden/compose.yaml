@@ -1,0 +1,9 @@
+services:
+  vaultwarden:
+    image: vaultwarden/server:latest
+    restart: unless-stopped
+    ports: ["${WEB_PORT}:80"]
+    environment:
+      ROCKET_TLS: '{certs="/tls/cert.pem",key="/tls/key.pem"}'
+    volumes: ["data:/data", "./tls:/tls:ro"]
+volumes: {data: {}}

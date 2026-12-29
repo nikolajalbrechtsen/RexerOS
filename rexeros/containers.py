@@ -1,0 +1,246 @@
+"""Linux containers (LXC), unprivileged by default. The LXC name is the container ID."""
+import asyncio
+import os
+import re
+import secrets
+import stat
+import time
+
+import aiohttp
+
+from .util import ApiError, BRIDGE, check_int, check_name, run
+
+LXC = "/var/lib/lxc"
+INDEX = "https://images.linuxcontainers.org/meta/1.0/index-system"
+IMAGE_RE = re.compile(r"[a-z0-9]+")
+RELEASE_RE = re.compile(r"[A-Za-z0-9._-]+")
+DISTROS = ("debian", "ubuntu", "alpine", "fedora", "archlinux", "almalinux", "rockylinux",
+           "opensuse", "devuan", "gentoo", "voidlinux", "centos", "kali")
+
+
+def parse_index(text):
+    """Turn the image server's index into {distro: [releases]} for amd64."""
+    images = {}
+    for line in text.splitlines():
+        part = line.split(";")
+        if len(part) >= 4 and part[2] == "amd64" and part[3] == "default" and part[0] in DISTROS:
+            images.setdefault(part[0], set()).add(part[1])
+    return {distro: sorted(images[distro], reverse=True) for distro in DISTROS if distro in images}
+
+
+def build_config(name, cores, memory, mac):
+    return "\n".join([
+        f"lxc.uts.name = {name}",
+        "lxc.net.0.type = veth",
+        f"lxc.net.0.link = {BRIDGE}",
+        "lxc.net.0.flags = up",
+        f"lxc.net.0.hwaddr = {mac}",
+        "lxc.idmap = u 0 100000 65536",
+        "lxc.idmap = g 0 100000 65536",
+        "lxc.apparmor.profile = generated",
+        "lxc.apparmor.allow_nesting = 1",
+        *limits(cores, memory),
+    ]) + "\n"
+
+
+def limits(cores, memory):
+    return [f"lxc.cgroup2.cpu.max = {cores * 100000} 100000",
+            f"lxc.cgroup2.memory.max = {memory * 1048576}"]
+
+
+def parse_config(text):
+    values = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and not line.lstrip().startswith("#"):
+            values[key.strip()] = value.strip()
+    return values
+
+
+def write_hostname(rootfs, name):
+    """Set the container's own name. It controls these files, so never follow its links."""
+    fds = []
+    try:
+        fds.append(os.open(rootfs, os.O_RDONLY | os.O_DIRECTORY))
+        fds.append(os.open("etc", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fds[0]))
+        fds.append(os.open("hostname", os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fds[1]))
+        if stat.S_ISREG(os.fstat(fds[2]).st_mode):
+            os.truncate(fds[2], 0)
+            os.write(fds[2], f"{name}\n".encode())
+    except OSError:
+        pass  # an unusual image; the name still applies through lxc.uts.name
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+class Containers:
+    def __init__(self):
+        self._cpu = {}
+        self._images = (0, {})
+
+    def ids(self):
+        try:
+            return sorted(int(n) for n in os.listdir(LXC)
+                          if n.isdigit() and os.path.isfile(f"{LXC}/{n}/config"))
+        except FileNotFoundError:
+            return []
+
+    def _config_path(self, ctid):
+        path = f"{LXC}/{int(ctid)}/config"
+        if not os.path.isfile(path):
+            raise ApiError(f"There is no container with ID {ctid}.", 404)
+        return path
+
+    async def images(self):
+        stamp, images = self._images
+        if not images or time.time() - stamp > 3600:
+            try:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as http:
+                    async with http.get(INDEX) as reply:
+                        reply.raise_for_status()
+                        images = parse_index(await reply.text())
+            except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+                raise ApiError(f"Could not reach the container image server: {err}", 502) from None
+            self._images = (time.time(), images)
+        return images
+
+    async def _describe(self, ctid):
+        with open(self._config_path(ctid), encoding="utf-8") as handle:
+            conf = parse_config(handle.read())
+        cores = max(1, int(conf.get("lxc.cgroup2.cpu.max", "100000 100000").split()[0]) // 100000)
+        info = {
+            "id": ctid, "kind": "container", "name": conf.get("lxc.uts.name", str(ctid)),
+            "status": "stopped", "cores": cores, "role": "user", "os": "linux",
+            "memory": int(conf.get("lxc.cgroup2.memory.max", 0)),
+            "bridge": conf.get("lxc.net.0.link"), "mac": conf.get("lxc.net.0.hwaddr"),
+            "autostart": os.path.exists(
+                f"/etc/systemd/system/multi-user.target.wants/lxc@{ctid}.service"),
+            "cpu": 0.0, "memory_used": 0, "ip": None,
+        }
+        _, text = await run("lxc-info", "-n", str(ctid), "-H", "-s", "-i", "-S", check=False)
+        fields = {}
+        for line in text.splitlines():
+            key, sep, value = line.partition(":")
+            if sep:
+                fields.setdefault(key.strip(), []).append(value.strip())
+        if fields.get("State") == ["RUNNING"]:
+            info["status"] = "running"
+            info["ip"] = next((a for a in fields.get("IP", []) if "." in a), None)
+            info["memory_used"] = int(fields.get("Memory use", ["0"])[0] or 0)
+            now, ns = time.monotonic(), int(fields.get("CPU use", ["0"])[0] or 0)
+            last = self._cpu.get(ctid)
+            if last and now > last[0] and ns >= last[1]:
+                info["cpu"] = round(min(100.0, (ns - last[1]) / 1e7 / (now - last[0]) / cores), 1)
+            self._cpu[ctid] = (now, ns)
+        else:
+            self._cpu.pop(ctid, None)
+        return info
+
+    async def list(self):
+        found = await asyncio.gather(*(self._describe(i) for i in self.ids()), return_exceptions=True)
+        return [item for item in found if isinstance(item, dict)]
+
+    @staticmethod
+    def parse_create(body):
+        distro, release = str(body.get("distro", "")), str(body.get("release", ""))
+        if not IMAGE_RE.fullmatch(distro) or not RELEASE_RE.fullmatch(release):
+            raise ApiError("Choose a system image.")
+        return {
+            "name": check_name(body.get("name")), "distro": distro, "release": release,
+            "cores": check_int(body, "cores", 1, 128, 1),
+            "memory": check_int(body, "memory", 64, 4 * 1024 * 1024, 512),
+            "autostart": bool(body.get("autostart", False)), "start": bool(body.get("start", True)),
+        }
+
+    async def create(self, task, ctid, spec):
+        images = await self.images()
+        if spec["release"] not in images.get(spec["distro"], []):
+            raise ApiError("That system image is no longer offered.")
+        mac = "02:" + ":".join(f"{b:02x}" for b in secrets.token_bytes(5))
+        conf = f"/run/rexeros/ct-{ctid}.conf"
+        with open(conf, "w", encoding="utf-8") as handle:
+            handle.write(build_config(spec["name"], spec["cores"], spec["memory"], mac))
+        task.say(f"Downloading {spec['distro']} {spec['release']}")
+        try:
+            _, out = await run("lxc-create", "-n", str(ctid), "-f", conf, "-t", "download", "--",
+                               "-d", spec["distro"], "-r", spec["release"], "-a", "amd64", timeout=1800)
+        finally:
+            os.unlink(conf)
+        task.say(out.strip()[-800:])
+        # Unprivileged containers must be able to reach their own files.
+        os.chmod(f"{LXC}/{ctid}", 0o711)
+        # The template replaces the name with the ID, so set it again.
+        await self.update(ctid, {"name": spec["name"]})
+        if spec["autostart"]:
+            await run("systemctl", "enable", f"lxc@{ctid}.service")
+        if spec["start"]:
+            await self.action(ctid, "start")
+        task.say("Container is ready")
+
+    async def _running(self, ctid):
+        _, text = await run("lxc-info", "-n", str(ctid), "-H", "-s", check=False)
+        return "RUNNING" in text
+
+    async def action(self, ctid, action):
+        self._config_path(ctid)
+        unit, running = f"lxc@{ctid}.service", await self._running(ctid)
+        if action == "start":
+            if running:
+                raise ApiError("The container is already running.")
+            await run("systemctl", "reset-failed", unit, check=False)
+            await run("systemctl", "start", unit)
+            for _ in range(20):
+                if await self._running(ctid):
+                    return
+                await asyncio.sleep(0.5)
+            _, log = await run("journalctl", "-u", unit, "-n", "8", "--no-pager", "-o", "cat", check=False)
+            raise ApiError(f"The container did not start: {log.strip()[-500:]}", 500)
+        if not running:
+            raise ApiError("The container is not running.")
+        if action == "shutdown":
+            await run("systemctl", "stop", unit, timeout=120)
+        elif action == "reboot":
+            await run("systemctl", "restart", unit, timeout=120)
+        elif action == "stop":
+            await run("lxc-stop", "-n", str(ctid), "-k")
+        else:
+            raise ApiError("Unknown action.")
+
+    async def update(self, ctid, body):
+        path = self._config_path(ctid)
+        with open(path, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        now = parse_config("\n".join(lines))
+        cores = check_int(body, "cores", 1, 128,
+                          max(1, int(now.get("lxc.cgroup2.cpu.max", "100000").split()[0]) // 100000))
+        memory = check_int(body, "memory", 64, 4 * 1024 * 1024,
+                           int(now.get("lxc.cgroup2.memory.max", 536870912)) // 1048576)
+        name = check_name(body.get("name", now.get("lxc.uts.name")))
+        drop = ("lxc.cgroup2.cpu.max", "lxc.cgroup2.memory.max", "lxc.uts.name")
+        lines = [ln for ln in lines if ln.partition("=")[0].strip() not in drop]
+        lines += [f"lxc.uts.name = {name}", *limits(cores, memory)]
+        with open(path + ".new", "w", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+        os.replace(path + ".new", path)
+        if name != now.get("lxc.uts.name"):
+            await asyncio.to_thread(write_hostname, f"{LXC}/{int(ctid)}/rootfs", name)
+        if await self._running(ctid):
+            await run("lxc-cgroup", "-n", str(ctid), "memory.max", str(memory * 1048576))
+            await run("lxc-cgroup", "-n", str(ctid), "cpu.max", f"{cores * 100000} 100000")
+        if "autostart" in body:
+            await run("systemctl", "enable" if body["autostart"] else "disable", f"lxc@{ctid}.service")
+
+    async def delete(self, ctid):
+        self._config_path(ctid)
+        if await self._running(ctid):
+            raise ApiError("Stop the container before deleting it.")
+        await run("systemctl", "disable", f"lxc@{ctid}.service", check=False)
+        await run("lxc-destroy", "-n", str(ctid), timeout=300)
+
+    async def shell_command(self, ctid):
+        self._config_path(ctid)
+        if not await self._running(ctid):
+            raise ApiError("Start the container to open its console.")
+        return ["lxc-attach", "-n", str(ctid), "--clear-env", "-v", "TERM=xterm-256color", "-v", "HOME=/root",
+                "--", "/bin/sh", "-c", "cd; command -v bash >/dev/null && exec bash -l; exec sh -l"]

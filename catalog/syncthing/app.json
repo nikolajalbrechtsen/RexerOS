@@ -1,0 +1,16 @@
+{
+  "name": "Syncthing",
+  "description": "Keeps folders in sync between devices",
+  "category": "Files",
+  "icon": "refresh",
+  "settings": [
+    {
+      "key": "WEB_PORT",
+      "type": "port",
+      "label": "Web port",
+      "default": 8384
+    }
+  ],
+  "note": "Set a password in Syncthing right after installing.",
+  "port_setting": "WEB_PORT"
+}

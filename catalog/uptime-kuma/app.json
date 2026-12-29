@@ -1,0 +1,15 @@
+{
+  "name": "Uptime Kuma",
+  "description": "Watches your sites and services",
+  "category": "Monitoring",
+  "icon": "activity",
+  "settings": [
+    {
+      "key": "WEB_PORT",
+      "type": "port",
+      "label": "Web port",
+      "default": 3001
+    }
+  ],
+  "port_setting": "WEB_PORT"
+}

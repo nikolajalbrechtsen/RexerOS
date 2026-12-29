@@ -1,0 +1,7 @@
+services:
+  homeassistant:
+    image: ghcr.io/home-assistant/home-assistant:stable
+    restart: unless-stopped
+    ports: ["${WEB_PORT}:8123"]
+    volumes: ["config:/config"]
+volumes: {config: {}}

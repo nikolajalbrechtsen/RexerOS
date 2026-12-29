@@ -1,0 +1,22 @@
+{
+  "name": "Pi-hole",
+  "description": "Blocks ads for your whole network",
+  "category": "Network",
+  "icon": "shield-check",
+  "path": "/admin",
+  "settings": [
+    {
+      "key": "WEB_PORT",
+      "type": "port",
+      "label": "Web port",
+      "default": 8081
+    },
+    {
+      "key": "ADMIN_PASSWORD",
+      "type": "secret",
+      "label": "ADMIN_PASSWORD"
+    }
+  ],
+  "note": "Set the apps VM's address as the DNS server in your router.",
+  "port_setting": "WEB_PORT"
+}

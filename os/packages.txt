@@ -1,0 +1,15 @@
+# Boot and base system
+linux-image-amd64 live-boot systemd-sysv systemd-resolved systemd-timesyncd libpam-systemd dbus
+grub-pc-bin grub-efi-amd64-bin grub2-common efibootmgr initramfs-tools zstd apparmor
+amd64-microcode intel-microcode firmware-linux-free firmware-realtek firmware-bnx2 firmware-bnx2x
+# Tools
+iproute2 iputils-ping ca-certificates curl wget nano less procps kmod udev pciutils usbutils
+openssh-server whiptail parted gdisk dosfstools e2fsprogs squashfs-tools xz-utils openssl
+console-setup keyboard-configuration kbd tzdata qemu-guest-agent logrotate
+# Virtual machines
+qemu-system-x86 qemu-utils ovmf seabios ipxe-qemu libvirt-daemon-system libvirt-clients
+libvirt-daemon-driver-qemu swtpm swtpm-tools genisoimage
+# Containers
+lxc lxcfs uidmap libpam-cgfs dnsmasq-base nftables
+# Dashboard
+python3 python3-aiohttp python3-libvirt python3-pampy novnc node-xterm

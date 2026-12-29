@@ -1,0 +1,221 @@
+#!/bin/bash
+# RexerOS installer. Asks its questions, then copies the live system to disk.
+# For unattended installs, attach a volume labelled REXERCFG holding answers.txt.
+set -Eeuo pipefail
+export NEWT_COLORS='root=green,black window=white,black border=green,black title=green,black
+textbox=white,black button=black,green actbutton=black,green compactbutton=white,black
+listbox=white,black actlistbox=black,green actsellistbox=black,green sellistbox=green,black
+entry=white,black label=white,black checkbox=white,black actcheckbox=black,green'
+LOG=/var/log/rexeros-install.log
+IMAGE=${REXEROS_IMAGE:-/run/live/medium/live/filesystem.squashfs}
+TARGET=/mnt/target
+TITLE="RexerOS installer"
+
+DISK='' HOST='rexer-01' NIC='' MODE='dhcp' ADDRESS='' GATEWAY='' DNS='' ZONE='UTC' KEYMAP='us'
+PASSWORD='' SSH_KEY='' FINISH='reboot' UNATTENDED=''
+
+ask() { whiptail --title "$TITLE" "$@" 3>&1 1>&2 2>&3; }
+say() { echo "$*" >>"$LOG"; echo "<2>rexeros: $*" >/dev/kmsg 2>/dev/null || true; echo "  $*"; }
+
+failed() {
+    local line=$1
+    trap - ERR
+    say "INSTALL FAILED at line $line"
+    if [ -z "$UNATTENDED" ]; then
+        whiptail --title "$TITLE" --msgbox "The installation failed.\n\n$(tail -n 6 "$LOG" | cut -c1-70)\n\nA shell opens next. The full log is $LOG." 18 76 || true
+        exec /bin/bash -l
+    fi
+    exit 1
+}
+
+valid_host() { [[ $1 =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]]; }
+valid_ip() {
+    local IFS=. part
+    [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    for part in $1; do ((10#$part <= 255)) || return 1; done
+}
+valid_cidr() { [[ $1 == */* ]] && valid_ip "${1%/*}" && [[ ${1#*/} =~ ^[0-9]{1,2}$ ]] && ((${1#*/} >= 1 && ${1#*/} <= 32)); }
+
+disks() {  # whole, writable disks of 16 GB or more, without the install medium
+    local live name size type ro model
+    live=$(lsblk -no PKNAME "$(findmnt -no SOURCE /run/live/medium 2>/dev/null)" 2>/dev/null | head -n1 || true)
+    while read -r name size type ro model; do
+        [ "$type" = disk ] && [ "$ro" = 0 ] && [ "$name" != "$live" ] && ((size >= 16000000000)) || continue
+        printf '/dev/%s\t%s GB %s\n' "$name" "$((size / 1000000000))" "${model:-disk}"
+    done < <(lsblk -bdnro NAME,SIZE,TYPE,RO,MODEL)
+}
+nics() {
+    local path
+    for path in /sys/class/net/*; do
+        if [ -e "$path/device" ]; then basename "$path"; fi
+    done
+}
+
+read_answers() {
+    local device key value
+    udevadm settle || true
+    device=$(blkid -L REXERCFG) || return 0
+    mkdir -p /run/rexercfg
+    mount -o ro "$device" /run/rexercfg
+    while IFS='=' read -r key value || [ -n "$key" ]; do
+        value=${value%$'\r'}
+        case $key in
+            disk) DISK=$value ;; hostname) HOST=$value ;; nic) NIC=$value ;; network) MODE=$value ;;
+            address) ADDRESS=$value ;; gateway) GATEWAY=$value ;; dns) DNS=$value ;; timezone) ZONE=$value ;;
+            keyboard) KEYMAP=$value ;; password) PASSWORD=$value ;; ssh_key) SSH_KEY=$value ;; finish) FINISH=$value ;;
+            ''|\#*) ;;
+            *) say "Unknown answer: $key"; return 1 ;;
+        esac
+    done < /run/rexercfg/answers.txt
+    umount /run/rexercfg
+    UNATTENDED=yes
+}
+
+ask_questions() {
+    local items=() line again=''
+    ask --yes-button Install --no-button Shell --yesno "Welcome to RexerOS.\n\nThis installs RexerOS on this computer. The disk you choose will be erased." 11 66 || exec /bin/bash -l
+    KEYMAP=$(ask --nocancel --menu "Keyboard" 17 60 9 us English dk Danish se Swedish no Norwegian de German gb British fr French es Spanish)
+    set_keyboard / ; setupcon --force >>"$LOG" 2>&1 || true
+
+    while IFS=$'\t' read -r -a line; do items+=("${line[@]}"); done < <(disks)
+    if [ ${#items[@]} -eq 0 ]; then
+        echo "No disk of 16 GB or more was found." >>"$LOG"; return 1
+    fi
+    DISK=$(ask --nocancel --menu "Choose a disk. EVERYTHING on it will be erased." 17 72 8 "${items[@]}")
+
+    while :; do
+        HOST=$(ask --nocancel --inputbox "Server name" 9 60 "$HOST")
+        valid_host "$HOST" && break
+        ask --msgbox "Use only letters, numbers and dashes." 8 50
+    done
+    items=()
+    while read -r line; do items+=("$line" "$(cat "/sys/class/net/$line/address")"); done < <(nics)
+    if [ ${#items[@]} -eq 0 ]; then
+        echo "No network card was found." >>"$LOG"; return 1
+    fi
+    NIC=$(ask --nocancel --menu "Network card" 15 60 6 "${items[@]}")
+    MODE=$(ask --nocancel --menu "Address" 11 60 2 dhcp "Automatic (DHCP)" static "Set it by hand")
+    if [ "$MODE" = static ]; then
+        while :; do
+            ADDRESS=$(ask --nocancel --inputbox "Address with prefix, such as 192.168.1.50/24" 9 60 "$ADDRESS")
+            GATEWAY=$(ask --nocancel --inputbox "Gateway" 9 60 "$GATEWAY")
+            DNS=$(ask --nocancel --inputbox "DNS server" 9 60 "${DNS:-$GATEWAY}")
+            valid_cidr "$ADDRESS" && valid_ip "$GATEWAY" && valid_ip "$DNS" && break
+            ask --msgbox "One of these addresses is not valid. Please check them." 8 60
+        done
+    fi
+    while :; do
+        ZONE=$(ask --nocancel --inputbox "Time zone, such as Europe/Copenhagen" 9 60 "$ZONE")
+        valid_zone && break
+        ask --msgbox "That time zone is not known." 8 50
+    done
+    while :; do
+        PASSWORD=$(ask --nocancel --passwordbox "Password for root. You sign in to the dashboard with it." 9 66)
+        again=$(ask --nocancel --passwordbox "Type the password again" 9 66)
+        [ ${#PASSWORD} -ge 8 ] && [ "$PASSWORD" = "$again" ] && break
+        ask --msgbox "The passwords must match and have at least 8 characters." 8 62
+    done
+    ask --defaultno --yes-button "Erase and install" --no-button "Turn off" --yesno "Ready to install.\n\nDisk:     $DISK (will be erased)\nName:     $HOST\nNetwork:  $NIC, $MODE $ADDRESS" 14 66 || { systemctl poweroff; exit 0; }
+}
+valid_zone() { [[ $ZONE =~ ^[A-Za-z0-9_+/-]+$ ]] && [ -f "/usr/share/zoneinfo/$ZONE" ]; }
+
+check_answers() {
+    [ -n "$NIC" ] || NIC=$(nics | head -n1)
+    [ -b "$DISK" ] && [ "$(lsblk -dno TYPE "$DISK")" = disk ] || { say "Not a disk: $DISK"; return 1; }
+    valid_host "$HOST" || { say "Invalid server name"; return 1; }
+    [ -n "$NIC" ] && [ -e "/sys/class/net/$NIC" ] || { say "Network card not found"; return 1; }
+    case $MODE in
+        dhcp) ;;
+        static) valid_cidr "$ADDRESS" && valid_ip "$GATEWAY" && valid_ip "$DNS" || { say "Invalid address"; return 1; } ;;
+        *) say "network must be dhcp or static"; return 1 ;;
+    esac
+    valid_zone || { say "Unknown time zone"; return 1; }
+    [[ $KEYMAP =~ ^[a-z]{2}$ ]] || { say "Invalid keyboard"; return 1; }
+    [ ${#PASSWORD} -ge 8 ] || { say "The password needs at least 8 characters"; return 1; }
+}
+
+set_keyboard() {
+    printf 'XKBMODEL="pc105"\nXKBLAYOUT="%s"\nXKBVARIANT=""\nXKBOPTIONS=""\nBACKSPACE="guess"\n' "$KEYMAP" >"$1/etc/default/keyboard"
+}
+
+install_system() {
+    local sep='' esp rootfs esp_id root_id
+    [[ $DISK =~ [0-9]$ ]] && sep=p
+    say "Preparing $DISK"
+    wipefs -af "$DISK" >>"$LOG" 2>&1
+    sgdisk -Z "$DISK" >>"$LOG" 2>&1 || true
+    sgdisk -n1:0:+1M -t1:ef02 -n2:0:+512M -t2:ef00 -n3:0:0 -t3:8300 "$DISK" >>"$LOG" 2>&1
+    partprobe "$DISK" >>"$LOG" 2>&1 || true
+    udevadm settle
+    esp=${DISK}${sep}2 rootfs=${DISK}${sep}3
+    mkfs.vfat -F32 -n REXER-EFI "$esp" >>"$LOG" 2>&1
+    mkfs.ext4 -qF -L rexeros "$rootfs" >>"$LOG" 2>&1
+    mkdir -p "$TARGET"
+    mount "$rootfs" "$TARGET"
+
+    say "Copying RexerOS"
+    unsquashfs -f -d "$TARGET" "$IMAGE" >>"$LOG" 2>&1
+    mkdir -p "$TARGET/boot/efi"
+    mount "$esp" "$TARGET/boot/efi"
+
+    say "Applying settings"
+    esp_id=$(blkid -s UUID -o value "$esp") root_id=$(blkid -s UUID -o value "$rootfs")
+    printf 'UUID=%s / ext4 errors=remount-ro 0 1\nUUID=%s /boot/efi vfat umask=0077 0 2\n' "$root_id" "$esp_id" >"$TARGET/etc/fstab"
+    echo "$HOST" >"$TARGET/etc/hostname"
+    printf '127.0.0.1 localhost\n127.0.1.1 %s\n::1 localhost ip6-localhost ip6-loopback\n' "$HOST" >"$TARGET/etc/hosts"
+    ln -sf "/usr/share/zoneinfo/$ZONE" "$TARGET/etc/localtime"
+    echo "$ZONE" >"$TARGET/etc/timezone"
+    set_keyboard "$TARGET"
+    : >"$TARGET/etc/machine-id"
+    mv "$TARGET/etc/issue.installed" "$TARGET/etc/issue"
+
+    local net=$TARGET/etc/systemd/network
+    mkdir -p "$net"
+    printf '[NetDev]\nName=vmbr0\nKind=bridge\nMACAddress=%s\n\n[Bridge]\nSTP=no\nForwardDelaySec=0\n' "$(cat "/sys/class/net/$NIC/address")" >"$net/10-vmbr0.netdev"
+    printf '[Match]\nName=%s\n\n[Network]\nBridge=vmbr0\n' "$NIC" >"$net/20-uplink.network"
+    if [ "$MODE" = static ]; then
+        printf '[Match]\nName=vmbr0\n\n[Network]\nAddress=%s\nGateway=%s\nDNS=%s\n' "$ADDRESS" "$GATEWAY" "$DNS" >"$net/30-vmbr0.network"
+    else
+        printf '[Match]\nName=vmbr0\n\n[Network]\nDHCP=yes\n\n[DHCPv4]\nClientIdentifier=mac\n' >"$net/30-vmbr0.network"
+    fi
+
+    local dir
+    for dir in dev proc sys run; do mount --rbind "/$dir" "$TARGET/$dir"; mount --make-rslave "$TARGET/$dir"; done
+    chroot "$TARGET" chpasswd <<<"root:$PASSWORD"
+    if [ -n "$SSH_KEY" ]; then
+        install -d -m 700 "$TARGET/root/.ssh"
+        echo "$SSH_KEY" >"$TARGET/root/.ssh/authorized_keys"
+        chmod 600 "$TARGET/root/.ssh/authorized_keys"
+    fi
+    rm -f "$TARGET"/etc/ssh/ssh_host_*
+    chroot "$TARGET" ssh-keygen -A >>"$LOG" 2>&1
+
+    say "Installing the boot loader"
+    chroot "$TARGET" env DEBIAN_FRONTEND=noninteractive apt-get purge -y live-boot live-boot-initramfs-tools >>"$LOG" 2>&1
+    chroot "$TARGET" systemctl disable rexeros-installer.service >>"$LOG" 2>&1
+    chroot "$TARGET" update-initramfs -u >>"$LOG" 2>&1
+    chroot "$TARGET" grub-install --target=i386-pc "$DISK" >>"$LOG" 2>&1
+    chroot "$TARGET" grub-install --target=x86_64-efi --efi-directory=/boot/efi --removable --no-nvram >>"$LOG" 2>&1
+    chroot "$TARGET" update-grub >>"$LOG" 2>&1
+
+    cp "$LOG" "$TARGET/var/log/rexeros-install.log"
+    sync
+    umount -R "$TARGET" || umount -Rl "$TARGET"
+    say "INSTALL FINISHED"
+}
+
+main() {
+    : >"$LOG"
+    trap 'failed $LINENO' ERR
+    read_answers
+    [ -n "$UNATTENDED" ] || ask_questions
+    clear || true
+    echo; echo "  Installing RexerOS. This takes a few minutes."; echo
+    check_answers
+    install_system
+    if [ -z "$UNATTENDED" ]; then
+        whiptail --title "$TITLE" --msgbox "RexerOS is installed.\n\nRemove the installation medium, then press Enter to restart. The address of the dashboard is shown on this screen after the restart." 12 66 || true
+    fi
+    if [ "$FINISH" = poweroff ]; then systemctl poweroff; else systemctl reboot; fi
+}
+main

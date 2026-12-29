@@ -1,0 +1,27 @@
+{
+  "name": "Nginx Proxy Manager",
+  "description": "Domain names and HTTPS for your apps",
+  "category": "Network",
+  "icon": "world",
+  "settings": [
+    {
+      "key": "WEB_PORT",
+      "type": "port",
+      "label": "Web port",
+      "default": 81
+    },
+    {
+      "key": "HTTP_PORT",
+      "type": "port",
+      "label": "HTTP port",
+      "default": 80
+    },
+    {
+      "key": "HTTPS_PORT",
+      "type": "port",
+      "label": "HTTPS port",
+      "default": 443
+    }
+  ],
+  "port_setting": "WEB_PORT"
+}

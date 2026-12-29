@@ -1,0 +1,8 @@
+services:
+  forgejo:
+    image: codeberg.org/forgejo/forgejo:11
+    restart: unless-stopped
+    ports: ["${WEB_PORT}:3000", "${SSH_PORT}:22"]
+    environment: {FORGEJO__server__SSH_PORT: "${SSH_PORT}"}
+    volumes: ["data:/data"]
+volumes: {data: {}}

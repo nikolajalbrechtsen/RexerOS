@@ -1,0 +1,21 @@
+{
+  "name": "Forgejo",
+  "description": "Private Git hosting",
+  "category": "Development",
+  "icon": "git-branch",
+  "settings": [
+    {
+      "key": "WEB_PORT",
+      "type": "port",
+      "label": "Web port",
+      "default": 3000
+    },
+    {
+      "key": "SSH_PORT",
+      "type": "port",
+      "label": "SSH port",
+      "default": 2222
+    }
+  ],
+  "port_setting": "WEB_PORT"
+}

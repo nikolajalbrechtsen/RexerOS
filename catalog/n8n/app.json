@@ -1,0 +1,15 @@
+{
+  "name": "n8n",
+  "description": "Workflow automation",
+  "category": "Automation",
+  "icon": "topology-star",
+  "settings": [
+    {
+      "key": "WEB_PORT",
+      "type": "port",
+      "label": "Web port",
+      "default": 5678
+    }
+  ],
+  "port_setting": "WEB_PORT"
+}

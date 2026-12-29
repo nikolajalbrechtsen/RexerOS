@@ -1,0 +1,23 @@
+services:
+  server:
+    image: ghcr.io/immich-app/immich-server:release
+    restart: unless-stopped
+    depends_on: [redis, database]
+    ports: ["${WEB_PORT}:2283"]
+    environment: {DB_HOSTNAME: database, DB_USERNAME: immich, DB_DATABASE_NAME: immich, DB_PASSWORD: "${DB_PASSWORD}", REDIS_HOSTNAME: redis}
+    volumes: ["library:/data"]
+  machine-learning:
+    image: ghcr.io/immich-app/immich-machine-learning:release
+    restart: unless-stopped
+    networks: {default: {aliases: [immich-machine-learning]}}
+    volumes: ["models:/cache"]
+  redis:
+    image: valkey/valkey:8-alpine
+    restart: unless-stopped
+  database:
+    image: ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0
+    restart: unless-stopped
+    shm_size: 128mb
+    environment: {POSTGRES_USER: immich, POSTGRES_DB: immich, POSTGRES_PASSWORD: "${DB_PASSWORD}", POSTGRES_INITDB_ARGS: --data-checksums}
+    volumes: ["db:/var/lib/postgresql/data"]
+volumes: {library: {}, models: {}, db: {}}

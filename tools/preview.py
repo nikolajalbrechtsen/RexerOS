@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Serve the dashboard with sample data on http://localhost:8010, for design work.
+
+Sign in as root with the password "preview". Nothing here touches real guests.
+The text consoles echo what you type; a VM console needs a VNC socket: preview.py /path/to/vnc.sock
+"""
+import pathlib
+import sys
+import time
+
+from aiohttp import web
+
+ROOT = pathlib.Path(__file__).parent.parent
+sys.path.insert(0, str(ROOT))
+from rexeros import apps, server, util  # noqa: E402
+from rexeros.auth import Auth  # noqa: E402
+
+GB = 1 << 30
+
+
+def guest(number, kind, name, status="running", **extra):
+    return {"id": number, "kind": kind, "name": name, "status": status, "os": "linux", "role": "user", "cores": 2,
+            "memory": 4 * GB, "autostart": True, "iso": None, "firmware": "bios", "bridge": "vmbr0",
+            "mac": f"52:54:00:00:00:{number % 256:02x}", "cpu": 7.0, "memory_used": int(1.4 * GB), "disk_size": 40 * GB,
+            "disk_used": 9 * GB, "ip": f"192.168.1.{number % 250}" if status == "running" else None, **extra}
+
+
+VMS = [guest(100, "vm", "windows-11", os="windows", firmware="uefi", cores=4, memory=8 * GB, memory_used=5 * GB,
+             disk_size=100 * GB, disk_used=46 * GB, cpu=12.0),
+       guest(101, "vm", "ubuntu-server"), guest(103, "vm", "debian-test", "stopped", cpu=0, memory_used=0),
+       guest(900, "vm", "docker-apps", role="apps", cpu=31.0)]
+CTS = [guest(200, "container", "web-proxy", memory=GB // 2, memory_used=GB // 9, cores=1),
+       guest(201, "container", "test-db", "stopped", memory=GB, cpu=0, memory_used=0)]
+
+
+class Guests:
+    def __init__(self, items):
+        self.items = items
+
+    async def list(self):
+        return self.items
+
+    async def vnc_socket(self, _number):
+        if len(sys.argv) < 2:
+            raise util.ApiError("The preview has no VM screen.")
+        return sys.argv[1]
+
+    async def shell_command(self, _number):
+        return ["/bin/cat"]
+
+    async def images(self):
+        return {"debian": ["trixie", "bookworm"], "alpine": ["edge", "3.22"]}
+
+
+class PreviewSystem:
+    def sample_cpu(self):
+        pass
+
+    def info(self):
+        return {"hostname": "rexer-01", "version": (ROOT / "VERSION").read_text().strip(), "kernel": "6.12-amd64",
+                "cpu_model": "Sample processor", "cores": 16, "cpu": 23.0, "load": 1.2, "memory": 32 * GB,
+                "memory_used": 18 * GB, "disk": 2000 * GB, "disk_used": 800 * GB, "uptime": 273600, "kvm": True,
+                "time": time.time()}
+
+    async def network(self):
+        return {"gateway": "192.168.1.1", "interfaces": [
+            {"name": "enp3s0", "mac": "52:54:00:aa:00:01", "up": True, "bridge": "vmbr0", "is_bridge": False,
+             "guest": False, "addresses": []},
+            {"name": "vmbr0", "mac": "52:54:00:aa:00:01", "up": True, "bridge": None, "is_bridge": True,
+             "guest": False, "addresses": ["192.168.1.50/24"]}]}
+
+
+class PreviewApps(apps.Apps):
+    async def overview(self):
+        data = await super().overview()
+        data["error"] = None
+        data["installed"] = [{**self.catalog[i], "id": i, "state": s, "port": 1, "env": {"ADMIN_PASSWORD": "sample"},
+                              "url": f"http://192.168.1.150:{self.catalog[i]['settings'][0]['default']}"}
+                             for i, s in (("home-assistant", "running"), ("pihole", "stopped"))]
+        return data
+
+
+vms, tasks = Guests(VMS), util.Tasks()
+done = util.Task("Create container web-proxy")
+done.state = "ok"
+done.say("Container is ready")
+tasks.items.append(done)
+state = server.State(vms, Guests(CTS), PreviewSystem(), PreviewApps(vms, str(ROOT / "catalog")),
+                     Auth(check=lambda _user, password: password == "preview"), tasks)
+web.run_app(server.make_app(state), host="127.0.0.1", port=8010, print=lambda *_: print("http://localhost:8010"),
+            shutdown_timeout=1)
