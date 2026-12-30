@@ -534,7 +534,15 @@ function systemPage() {
     power("reboot", "Restart server", "All VMs and containers are shut down first."), power("poweroff", "Turn off server", "All VMs and containers are shut down. You need physical access to turn it on again.")]),
   h("dl", { class: "panel facts" }, [["RexerOS version", n.version], ["Host name", n.hostname], ["Processor", n.cpu_model], ["Cores", n.cores], ["Kernel", n.kernel], ["Uptime", ago(n.uptime)],
     ["Load", n.load.toFixed(2)], ["Hardware virtualization", n.kvm ? "On" : "Off"]].map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, String(v))))),
-  S.system ? [updatesPanel(S.system.updates), devicesPanel(S.system.passthrough)] : h("p", { class: "dim" }, "Loading")];
+  S.system ? devicesPanel(S.system.passthrough) : h("p", { class: "dim" }, "Loading")];
+}
+function settingsPage() {
+  if (!S.system) return [h("h1", {}, "Settings"), h("p", { class: "dim" }, "Loading")];
+  const u = S.system.updates;
+  return [h("h1", {}, "Settings"), updatesPanel(u),
+    h("div", { class: "panel" }, h("div", { class: "row" }, h("h2", { class: "grow" }, "Update settings"), can("admin") && button("Change", "settings", updateSettings)),
+      h("dl", { class: "facts", style: "margin-top:8px" }, [["Look for updates every day", u.auto ? "On" : "Off"], ["GitHub access token", u.token ? "Saved" : "Not set"]].map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, v)))),
+      h("p", { class: "dim", style: "margin-top:8px" }, "Updates install on this server as it is. You do not need to reinstall it, and your VMs, containers, apps and settings stay."))];
 }
 const RESTARTS = "The dashboard restarts and you sign in again. VMs and containers keep running. If this server is a VM itself, take a snapshot of it first.";
 const install = (what) => async () => { await api("POST", "/updates/install", { what }); toast("The update has started"); };
@@ -543,14 +551,13 @@ function updatesPanel(u) {
   return h("div", { class: "panel" }, h("div", { class: "row" }, h("h2", { class: "grow" }, "Updates"),
     admin && idle && [button("Check now", "refresh", () => attempt(() => api("POST", "/updates/check", {}), "Checked for updates")),
       button("Install from file", "upload", () => uploadFile("Install from file", "RexerOS update file", ".img", () => "/api/updates/file", ({ version }) =>
-        confirmBox(`Install RexerOS ${version}?`, `The file is signed by the project. ${RESTARTS}`, "Install", install("file")))),
-      button("Settings", "settings", updateSettings)]),
+        confirmBox(`Install RexerOS ${version}?`, `The file is signed by the project. ${RESTARTS}`, "Install", install("file"))))]),
   u.running && h("p", { class: "ok" }, "Updating. This can take up to 20 minutes. Do not turn the server off."),
   u.checking && h("p", { class: "dim" }, "Checking"),
   u.restart && !u.running && h("p", { class: "warn" }, "A new kernel is installed. Restart the server to use it."),
   !u.running && u.result === false && h("p", { class: "err" }, "The last update failed. The end of its log is below. You can start it again."),
   !u.running && u.result === true && !u.latest && h("p", { class: "ok" }, "The last update was installed."),
-  u.error && h("p", { class: "warn" }, u.error),
+  u.error && h("div", { class: "row" }, h("p", { class: "warn grow" }, u.error), admin && u.denied && button(u.token ? "Replace token" : "Add token", "settings", updateSettings, "main")),
   table(null, [["RexerOS", u.latest ? `Version ${u.latest.version} is available` : u.checked && !u.error ? `${u.version} is the newest version` : `Version ${u.version}`,
     u.latest && h("div", { class: "row" }, button("What is new", "list-details", () => dialog(`RexerOS ${u.latest.version}`, h("pre", { class: "notes" }, u.latest.notes || "No notes."))),
       admin && idle && button("Install", "download", () => confirmBox(`Install RexerOS ${u.latest.version}?`, RESTARTS, "Install", install("latest")), "main"))],
@@ -599,13 +606,17 @@ async function vmDevices(g) {
 
 // --- shell ---------------------------------------------------------------
 const PAGES = [["dashboard", "Dashboard", "layout-dashboard"], ["vms", "Virtual machines", "device-desktop"], ["containers", "Containers", "box"],
-  ["apps", "App store", "apps"], ["storage", "Storage", "database"], ["backups", "Backups", "download"], ["network", "Network", "network"], ["firewall", "Firewall", "shield-check"], ["users", "Users", "user"], ["system", "System", "server-2"]];
+  ["apps", "App store", "apps"], ["storage", "Storage", "database"], ["backups", "Backups", "download"], ["network", "Network", "network"], ["firewall", "Firewall", "shield-check"], ["users", "Users", "user"], ["system", "System", "server-2"], ["settings", "Settings", "settings"]];
+const waiting = () => {
+  const u = S.data.updates;
+  return u && [u.version && `RexerOS ${u.version}`, u.packages > 0 && `${u.packages} system packages`].filter(Boolean).join(", ");
+};
 let drawn = "";
 function render(force) {
   if (!S.data) return;
   const [name, id] = page();
   const current = PAGES.some(([p]) => p === name) ? name : "dashboard";
-  const content = { dashboard, vms: () => guestPage("vms", id), containers: () => guestPage("containers", id), apps: store, storage: storagePage, backups: backupsPage, network: networkPage, firewall: firewallPage, users: usersPage, system: systemPage }[current]();
+  const content = { dashboard, vms: () => guestPage("vms", id), containers: () => guestPage("containers", id), apps: store, storage: storagePage, backups: backupsPage, network: networkPage, firewall: firewallPage, users: usersPage, system: systemPage, settings: settingsPage }[current]();
   const main = h("main", {}, content.flat(Infinity).filter(Boolean));
   const key = current + (id || "") + main.outerHTML;
   if (!force && key === drawn && root.querySelector("main")) return;
@@ -616,7 +627,7 @@ function render(force) {
       button(S.data.user, "user", account), button("Sign out", "logout", async () => { await api("POST", "/logout", {}).catch(() => {}); S.data = null; login(); })),
     h("div", { class: "shell" }, h("nav", { "aria-label": "Main" }), main));
   } else root.querySelector("main").replaceWith(main);
-  root.querySelector("nav").replaceChildren(...PAGES.filter(([p]) => p !== "users" || can("admin")).map(([p, label, ico]) => h("a", { href: `#/${p}`, "aria-current": p === current ? "page" : null }, icon(ico), label)));
+  root.querySelector("nav").replaceChildren(...PAGES.filter(([p]) => p !== "users" || can("admin")).map(([p, label, ico]) => h("a", { href: `#/${p}`, "aria-current": p === current ? "page" : null }, icon(ico), label, p === "settings" && waiting() && h("span", { class: "badge", title: waiting() }, "Update"))));
   if (focus) { const el = document.getElementById(focus); el?.focus(); if (caret !== null && caret !== undefined) el?.setSelectionRange?.(caret, caret); }
 }
 let busy = false;
@@ -629,12 +640,13 @@ async function refresh() {
     const guest = (name === "vms" || name === "containers") && id && tab;
     const slot = guest && tab !== "backups" ? null : guest ? "backups" : name;
     const extra = guest && slot === null ? ["snapshots", "firewall"].includes(tab) && `/${name}/${id}/${tab}`
-      : { apps: "/apps", storage: "/storage", network: "/network", backups: "/backups", firewall: "/firewall", users: can("admin") && "/users", system: "/system" }[slot];
+      : { apps: "/apps", storage: "/storage", network: "/network", backups: "/backups", firewall: "/firewall", users: can("admin") && "/users", system: "/system", settings: "/system" }[slot];
     const [data, more] = await Promise.all([api("GET", "/overview"), extra ? api("GET", extra) : null]);
     if (S.data && S.data.node.version !== data.node.version) return location.reload();
     S.data = data;
     if (more && slot) S[slot] = more;
     else if (more) S.tab[extra] = more;
+    if (name === "settings" && more) S.system = more;
     for (const t of data.tasks) {
       if (S.seen.get(t.id) === "running" && t.state !== "running") toast(t.state === "ok" ? `${t.title}: done` : `${t.title} failed: ${t.log.at(-1) || ""}`, t.state === "error");
       S.seen.set(t.id, t.state);

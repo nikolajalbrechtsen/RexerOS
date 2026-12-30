@@ -1,7 +1,7 @@
 #!/bin/bash
 # Install the ISO in a QEMU machine set up like a Proxmox VM, then boot it.
 #   tools/test-iso.sh install|start|stop|log  [bios|uefi]
-# Needs /dev/kvm. State is kept in $REXEROS_TEST (default /var/cache/rexeros-test).
+# USB=1 starts the installer from a USB stick instead of a CD. Needs /dev/kvm. State is kept in $REXEROS_TEST (default /var/cache/rexeros-test).
 set -Eeuo pipefail
 cd "$(dirname "$0")/.."
 FW=${2:-bios}
@@ -41,8 +41,14 @@ install)
     printf 'disk=/dev/sda\nhostname=rexer-test\nnetwork=dhcp\ntimezone=Europe/Copenhagen\nkeyboard=dk\npassword=%s\nssh_key=%s\nfinish=poweroff\n' \
         "$(cat "$DIR/password")" "$(cat "$DIR/key.pub")" >"$DIR/cfg/answers.txt"
     genisoimage -quiet -V REXERCFG -J -r -o "$DIR/cfg.iso" "$DIR/cfg/answers.txt"
-    qemu-system-x86_64 "${args[@]}" -m 3072 -netdev user,id=n0 -cdrom "$ISO" -drive "file=$DIR/cfg.iso,media=cdrom" \
-        -boot d -serial "file:$DIR/install.log"
+    medium=(-cdrom "$ISO" -boot d)
+    if [ -n "${USB:-}" ]; then
+        cp "$ISO" "$DIR/usb.img"; truncate -s 32G "$DIR/usb.img"
+        # shellcheck disable=SC2054
+        medium=(-drive "if=none,id=stick,format=raw,file=$DIR/usb.img" -device qemu-xhci -device usb-storage,drive=stick,bootindex=0)
+    fi
+    qemu-system-x86_64 "${args[@]}" "${medium[@]}" -m 3072 -netdev user,id=n0 -drive "file=$DIR/cfg.iso,media=cdrom" \
+        -serial "file:$DIR/install.log"
     for _ in $(seq 1 "${WAIT:-300}"); do
         running || break
         if grep -q "INSTALL FAILED" "$DIR/install.log"; then break; fi

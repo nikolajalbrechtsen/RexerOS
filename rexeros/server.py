@@ -256,6 +256,7 @@ async def overview(request):
         "user": request["user"], "role": st.auth.role(request["user"]),
         "totp": next(u["totp"] for u in st.auth.public() if u["name"] == request["user"]),
         "storages": st.storages.names() if st.storages else ["local"], "node": st.system.info(),
+        "updates": st.updates.waiting() if st.updates else None,
         "guests": st.guests, "guest_error": st.guest_error, "tasks": st.tasks.public()})
 
 

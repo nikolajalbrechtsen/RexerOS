@@ -147,9 +147,9 @@ tasks.items.append(done)
 state = server.State(vms, Guests(CTS), PreviewSystem(), PreviewApps(vms, str(ROOT / "catalog")),
                      Auth(check=lambda _user, password: password == "preview", path=f"{TEMP}/users.json"), tasks,
                      PreviewStorages(f"{TEMP}/storage.json"), PreviewFirewall(f"{TEMP}/firewall.json"), f"{TEMP}/jobs.json",
-                     PreviewUpdates("0.2.0", f"{TEMP}/updates.json", f"{TEMP}/update", f"{TEMP}/token"), PreviewPassthrough(f"{TEMP}/vfio"))
+                     PreviewUpdates("0.3.1", f"{TEMP}/updates.json", f"{TEMP}/update", f"{TEMP}/token"), PreviewPassthrough(f"{TEMP}/vfio"))
 state.updates.data.update(checked=time.time() - 4000, packages=["libssl3", "openssl", "linux-image-amd64"],
-                          latest={"version": "0.3.0", "notes": "Updates from the dashboard\nPCI and GPU passthrough\n13 more apps", "size": 1, "url": ""})
+                          latest={"version": "0.3.2", "notes": "Sample notes", "size": 1, "url": ""})
 rule = {"protocol": "tcp", "ports": "443", "source": "", "note": "Website"}
 state.firewall.data["guests"]["101"] = {"enabled": True, "rules": [rule, {**rule, "ports": "22", "source": "192.168.1.0/24", "note": "SSH"}]}
 state.backups.jobs = [{"id": "a1", "guests": "all", "time": "02:00", "days": [0, 1, 2, 3, 4, 5, 6], "storage": "tank", "keep": 7,

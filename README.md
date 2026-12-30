@@ -39,6 +39,7 @@ Good to know in 0.3:
 
 ## Try it
 
+- [Install RexerOS on a computer](docs/hardware.md)
 - [Test RexerOS inside Proxmox](docs/proxmox.md)
 - [Update an installed server](docs/updates.md)
 - [Give a graphics card to a VM](docs/passthrough.md)

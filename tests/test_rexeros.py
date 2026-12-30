@@ -625,3 +625,12 @@ async def test_download_from_github(tmp_path, monkeypatch, aiohttp_server):
     assert up.data["error"] is None and up.data["latest"]["version"] == "0.4.0"
     await up.download()
     assert (tmp_path / "update/update").read_bytes() == data and seen == [None]
+
+
+def test_waiting_updates(tmp_path):
+    up = updates.Updates("0.3.1", str(tmp_path / "u.json"), str(tmp_path / "update"), str(tmp_path / "token"))
+    assert up.waiting() == {"version": None, "packages": 0}
+    up.data.update(latest={"version": "0.3.2"}, packages=["openssl"])
+    assert up.waiting() == {"version": "0.3.2", "packages": 1}
+    up.data["latest"] = {"version": "0.3.1"}  # already installed
+    assert up.waiting()["version"] is None
