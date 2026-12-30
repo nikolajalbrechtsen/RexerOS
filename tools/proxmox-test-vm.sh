@@ -1,13 +1,13 @@
 #!/bin/bash
 # Create a VM for trying RexerOS on a Proxmox VE host. Run it in the host's shell.
 #   bash proxmox-test-vm.sh [options]
-#     --iso VOLUME       default local:iso/rexeros-0.4.0-amd64.iso
+#     --iso VOLUME       default local:iso/rexeros-0.4.1-amd64.iso
 #     --storage NAME     where the VM's disk goes, default local-lvm
 #     --bridge NAME      default vmbr0
 #     --memory MB        default 8192     --cores N   default 4
 #     --disk GB          default 80       --vmid N    default next free
 set -Eeuo pipefail
-ISO=local:iso/rexeros-0.4.0-amd64.iso STORAGE=local-lvm BRIDGE=vmbr0 MEMORY=8192 CORES=4 DISK=80 VMID=
+ISO=local:iso/rexeros-0.4.1-amd64.iso STORAGE=local-lvm BRIDGE=vmbr0 MEMORY=8192 CORES=4 DISK=80 VMID=
 while [ $# -gt 0 ]; do
     [ $# -ge 2 ] || { echo "Missing a value for $1" >&2; exit 2; }
     case $1 in

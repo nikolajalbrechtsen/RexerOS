@@ -8,7 +8,7 @@ You need about 8 GB of free memory and 80 GB of storage. 4 GB is enough for a fi
 ## 1. Upload the ISO
 
 In Proxmox, open your node, then **local > ISO Images > Upload**, and choose
-`rexeros-0.4.0-amd64.iso`. You can paste the checksum from the `.sha256` file (SHA-256).
+`rexeros-0.4.1-amd64.iso`. You can paste the checksum from the `.sha256` file (SHA-256).
 
 ## 2. Create the VM
 

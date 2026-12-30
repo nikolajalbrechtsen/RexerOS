@@ -880,3 +880,16 @@ async def test_images_are_unpacked_one_at_a_time(monkeypatch):
     monkeypatch.setattr(containers, "run", fake_run)
     await asyncio.gather(*(containers.make_from_image(n, "conf", "debian", "trixie") for n in ("app-base", 100, 101)))
     assert most == 1
+
+
+async def test_a_page_from_before_an_update_loads_itself_again(client):
+    """Old pages compare the versions of two overviews. Newer ones say that they can do it by themselves."""
+    head = await sign_in(client)
+
+    async def versions(extra):
+        return {(await (await client.get("/api/overview", headers={**head, **extra})).json())["node"].get("version") for _ in range(3)}
+
+    browser = {"Sec-Fetch-Site": "same-origin"}
+    assert len(await versions(browser)) == 3
+    assert len(await versions({**browser, "X-RexerOS-Page": "1"})) == 1
+    assert len(await versions({})) == 1  # scripts

@@ -32,12 +32,12 @@ all have moved, shut the VM down and delete it. Take a backup of the VM first.
 
 ## From 0.1 or 0.2
 
-1. Download `rexeros-0.4.0-upgrade.img` from the GitHub release.
+1. Download `rexeros-0.4.1-upgrade.img` from the GitHub release.
 2. In the dashboard, choose **Storage > Upload image** and pick the file.
 3. Open **System > Shell** and run:
 
    ```sh
-   bash /var/lib/rexeros/isos/rexeros-0.4.0-upgrade.img
+   bash /var/lib/rexeros/isos/rexeros-0.4.1-upgrade.img
    ```
 
 4. Sign in again. You can delete the file under **Storage**.

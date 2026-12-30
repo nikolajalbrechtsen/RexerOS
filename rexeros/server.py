@@ -10,6 +10,7 @@ import signal
 import ssl
 import struct
 import termios
+import time
 from urllib.parse import quote, urlsplit
 
 import aiohttp
@@ -284,11 +285,16 @@ async def users_remove(request):
 @routes.get("/api/overview")
 async def overview(request):
     st = state(request)
+    info = st.system.info()
+    if "Sec-Fetch-Site" in request.headers and "X-RexerOS-Page" not in request.headers and not request["node"]:
+        # A browser tab that was open during an update from 0.4.0 or older. Its page loads itself again when the
+        # version changes, but forgets the version when it signs in, so show it a change now.
+        info = {**info, "version": f"{info.get('version')} {time.time()}"}
     return web.json_response({
         "user": request["user"], "role": request["role"],
         "totp": not request["node"] and next(u["totp"] for u in st.auth.public() if u["name"] == request["user"]),
         "cluster": st.cluster and st.cluster.public(),
-        "storages": st.storages.names() if st.storages else ["local"], "node": st.system.info(),
+        "storages": st.storages.names() if st.storages else ["local"], "node": info,
         "updates": st.updates.waiting() if st.updates else None,
         "guests": st.guests, "guest_error": st.guest_error, "tasks": st.tasks.public()})
 
