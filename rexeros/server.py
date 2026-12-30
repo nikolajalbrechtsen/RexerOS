@@ -15,11 +15,14 @@ from urllib.parse import quote, urlsplit
 import aiohttp
 from aiohttp import WSMsgType, web
 
-from .apps import Apps, VMID
-from .auth import Auth, COOKIE, LIFETIME, NeedCode, ROLES
+from .apps import Apps
+from .auth import Auth, COOKIE, LIFETIME, NeedCode, ROLES, USER_RE
 from .backups import Backups
+from .cluster import Cluster, readable, write_issue
 from .containers import Containers
 from .firewall import Firewall
+from .moves import CHUNK, Moves
+from .oldapps import VMID
 from .passthrough import Passthrough
 from .storage import Storages
 from .updates import Updates
@@ -50,19 +53,24 @@ ACCESS = {
     ("GET", "/api/ws/shell"): "admin",
     ("GET", "/api/users"): "admin",
     ("GET", "/api/disks"): "admin",
+    ("*", "/api/nodes/{node}/{path}"): "viewer",  # the other server checks the role for what is asked
 }
+# What a member may not ask for on behalf of its users: everything about sessions and the cluster itself.
+OWN = ("/api/login", "/api/logout", "/api/account", "/api/cluster", "/api/nodes", "/api/peer")
 
 
 def needed_role(method, path):
-    return ACCESS.get((method, path)) or ("viewer" if method in ("GET", "HEAD") else "admin")
+    return ACCESS.get((method, path)) or ACCESS.get(("*", path)) or ("viewer" if method in ("GET", "HEAD") else "admin")
 
 
 class State:
     def __init__(self, vms, containers, system, apps, auth, tasks, storages=None, firewall=None, backups_file=None,
-                 updates=None, passthrough=None):
+                 updates=None, passthrough=None, cluster=None):
         self.reserved = set()
         self.updates, self.passthrough = updates, passthrough
         self.busy = Busy()
+        self.cluster = cluster
+        self.moves = Moves(self)
         self.consoles = set()
         self.storages, self.firewall = storages, firewall
         self.backups = backups_file and Backups(storages, vms, containers, self.busy, tasks, self.next_id,
@@ -79,7 +87,7 @@ class State:
     async def close_consoles(self):
         """End consoles whose user has signed out, was removed or got another role."""
         for ws, token in list(self.consoles):
-            if not self.auth.user(token):
+            if token and not self.auth.user(token):  # without a token, the server it came through watches it
                 await ws.close(message=b"Signed out")
 
     async def settle(self):
@@ -99,10 +107,23 @@ class State:
         if self.firewall and not self.guest_error:
             await self.firewall.sync(self.guests)
 
-    async def next_id(self):
-        """Hold the next free ID until the guest using it exists."""
+    def about(self):
+        """What the other servers of the cluster are told about this one."""
+        info = self.system.info()
+        return {"name": info["hostname"], "version": info.get("version"), "cpu_id": info.get("cpu_id"),
+                "node": {k: info.get(k) for k in ("cpu", "cores", "memory", "memory_used", "disk", "disk_used", "uptime")},
+                "storages": self.storages.names(),
+                "guests": [{k: g.get(k) for k in ("id", "kind", "name", "status", "ip", "app", "memory")} for g in self.guests]}
+
+    async def next_id(self, wanted=None):
+        """Hold the next free ID until the guest using it exists. One that moves here keeps its ID if it can."""
         used = {g["id"] for g in await self.vms.list()} | set(self.containers.ids())
         used |= self.reserved | {VMID}
+        if wanted and wanted not in used:
+            self.reserved.add(wanted)
+            return wanted
+        if self.cluster:
+            used |= self.cluster.guest_ids()
         if self.backups:  # so that a restore can never land on an unrelated guest
             used |= {b["guest"] for b in self.backups.list()}
         number = 100
@@ -140,22 +161,33 @@ async def guard(request, handler):
         if request.path.startswith("/api/"):
             if request.method not in ("GET", "HEAD") and request.headers.get("X-RexerOS") != "1":
                 raise ApiError("The request did not come from the dashboard.", 403)
-            if request.path != "/api/login":
-                auth = state(request).auth
-                user = request["user"] = auth.user(request.cookies.get(COOKIE))
-                if not user:
-                    raise ApiError("Sign in to continue.", 401)
-                resource = request.match_info.route.resource
-                need = needed_role(request.method, resource.canonical if resource else "")
-                if ROLES.index(auth.role(user)) < ROLES.index(need):
+            resource = request.match_info.route.resource
+            path, st = resource.canonical if resource else "", state(request)
+            node = request["node"] = st.cluster and st.cluster.sender(request.headers)
+            if path.startswith("/api/peer/"):
+                if not node or "X-RexerOS-User" in request.headers:
+                    raise ApiError("This is only for servers of the same cluster.", 401)
+            elif path != "/api/login":
+                if node:
+                    user, role = request.headers.get("X-RexerOS-User", ""), request.headers.get("X-RexerOS-Role")
+                    if not (user == "root" or USER_RE.fullmatch(user)) or role not in ROLES or path.startswith(OWN):
+                        raise ApiError("This cannot be asked through another server.", 403)
+                    name = f"{user}@{st.cluster.label(node)}"
+                else:
+                    user = name = st.auth.user(request.cookies.get(COOKIE))
+                    if not user:
+                        raise ApiError("Sign in to continue.", 401)
+                    role = st.auth.role(user)
+                request["user"], request["role"] = user, role
+                if ROLES.index(role) < ROLES.index(needed_role(request.method, path)):
                     raise ApiError("Your role does not allow this.", 403)
-                if request.method not in ("GET", "HEAD") or request.path.startswith("/api/ws/"):
-                    log.info("%s: %s %s", user, request.method, request.path)  # an audit trail in the journal
-            if request.path.startswith("/api/ws/") and not same_origin(request):
+                if request.method not in ("GET", "HEAD") or "/ws/" in request.path:
+                    log.info("%s: %s %s", name, request.method, request.path)  # an audit trail in the journal
+            if not node and ("/ws/" in request.path or request.headers.get("Upgrade")) and not same_origin(request):
                 raise ApiError("The request did not come from the dashboard.", 403)
         response = await handler(request)
     except ApiError as err:
-        response = web.json_response({"error": err.message, "need_code": isinstance(err, NeedCode)},
+        response = web.json_response({"error": err.message, "need_code": isinstance(err, NeedCode) or bool(getattr(err, "need_code", False))},
                                      status=err.status)
     except web.HTTPException as err:
         if err.status < 400:
@@ -253,8 +285,9 @@ async def users_remove(request):
 async def overview(request):
     st = state(request)
     return web.json_response({
-        "user": request["user"], "role": st.auth.role(request["user"]),
-        "totp": next(u["totp"] for u in st.auth.public() if u["name"] == request["user"]),
+        "user": request["user"], "role": request["role"],
+        "totp": not request["node"] and next(u["totp"] for u in st.auth.public() if u["name"] == request["user"]),
+        "cluster": st.cluster and st.cluster.public(),
         "storages": st.storages.names() if st.storages else ["local"], "node": st.system.info(),
         "updates": st.updates.waiting() if st.updates else None,
         "guests": st.guests, "guest_error": st.guest_error, "tasks": st.tasks.public()})
@@ -274,11 +307,168 @@ async def power(request):
     return done()
 
 
+# --- cluster -----------------------------------------------------------------
+@routes.get("/api/cluster")
+async def cluster_get(request):
+    cluster = state(request).cluster
+    return web.json_response({"fingerprint": readable(cluster.fingerprint()), "cluster": cluster.public()})
+
+
+@routes.post("/api/cluster/look")
+async def cluster_look(request):
+    return web.json_response(await state(request).cluster.look((await body_of(request)).get("address")))
+
+
+@routes.post("/api/cluster/members")
+async def cluster_add(request):
+    await state(request).cluster.add(await body_of(request))
+    return done()
+
+
+@routes.patch("/api/cluster/members/{node}")
+async def cluster_address(request):
+    cluster = state(request).cluster
+    await cluster.set_address(request.match_info["node"], (await body_of(request)).get("address"))
+    await cluster.poll()
+    return done()
+
+
+@routes.delete("/api/cluster/members/{node}")
+async def cluster_remove(request):
+    return done(told=await state(request).cluster.remove(request.match_info["node"]))
+
+
+@routes.post("/api/cluster/join")
+async def cluster_join(request):
+    """Asked by the server that adds this one, signed in as an administrator here."""
+    return done(**await state(request).cluster.join(await body_of(request), request.remote))
+
+
+@routes.post("/api/cluster/leave")
+async def cluster_leave(request):
+    await state(request).cluster.leave()
+    return done()
+
+
+@routes.post("/api/peer/hello")
+async def peer_hello(request):
+    st, rev = state(request), (await body_of(request)).get("rev")
+    await st.cluster.heard_from(request["node"], request.remote)
+    return web.json_response(st.cluster.answer(rev if type(rev) is int else 0, st.about()))
+
+
+@routes.post("/api/peer/state")
+async def peer_state(request):
+    await state(request).cluster.adopt(await body_of(request))
+    return done()
+
+
+@routes.post("/api/peer/leave")
+async def peer_leave(request):
+    await state(request).cluster.leave()
+    return done()
+
+
+@routes.post("/api/peer/incoming")
+async def move_begin(request):
+    return web.json_response(await state(request).moves.begin(request["node"], await body_of(request)))
+
+
+MOVE = "/api/peer/incoming/{move}"
+
+
+@routes.put(MOVE + "/data")
+async def move_data(request):
+    await state(request).moves.receive(request.match_info["move"], request["node"], request.content)
+    return done()
+
+
+@routes.put(MOVE + "/snapshots/{name}")
+async def move_snapshot(request):
+    name = check_name(request.match_info["name"])
+    await state(request).moves.receive(request.match_info["move"], request["node"], request.content, name)
+    return done()
+
+
+@routes.get(MOVE + "/tunnel/{which}")
+async def move_tunnel(request):
+    return await state(request).moves.tunnel(request.match_info["move"], request["node"], request.match_info["which"], request)
+
+
+@routes.post(MOVE + "/finish")
+async def move_finish(request):
+    await state(request).moves.finish(request.match_info["move"], request["node"], bool((await body_of(request)).get("start")))
+    return done()
+
+
+@routes.delete(MOVE)
+async def move_abort(request):
+    await state(request).moves.abort(request.match_info["move"], request["node"])
+    return done()
+
+
+@routes.route("*", "/api/nodes/{node}/{path:.+}")
+async def through(request):
+    """Pass a request of a signed-in user on to another server of the cluster."""
+    cluster, node = state(request).cluster, request.match_info["node"]
+    rest = request.rel_url.raw_path.split("/", 4)[4]
+    query = f"?{request.rel_url.raw_query_string}" if request.rel_url.raw_query_string else ""
+    url, options = cluster.target(node, f"/api/{rest}{query}", request["user"], request["role"])
+    if request.headers.get("Upgrade"):
+        return await console_through(request, cluster, node, url, options)
+    if "Content-Type" in request.headers:
+        options["headers"]["Content-Type"] = request.headers["Content-Type"]
+    body = None
+    if request.can_read_body:
+        body = request.content.iter_chunked(CHUNK)
+        if request.content_length is not None:
+            options["headers"]["Content-Length"] = str(request.content_length)
+    try:
+        async with cluster.http().request(request.method, url, data=body, **options) as reply:
+            data, status = await reply.read(), reply.status
+    except aiohttp.ClientError as err:
+        raise cluster.trouble(node, err) from None
+    if status == 401:  # about the servers, not about this user's session
+        raise ApiError(f"{cluster.label(node)} no longer accepts this server. Remove it from the cluster and add it again.", 502)
+    return web.Response(body=data, status=status, content_type="application/json")
+
+
+async def console_through(request, cluster, node, url, options):
+    options.pop("allow_redirects")
+    try:
+        there = await cluster.http().ws_connect(url, max_msg_size=1 << 24, heartbeat=30, **options)
+    except aiohttp.ClientError as err:
+        raise cluster.trouble(node, err) from None
+    ws = web.WebSocketResponse(heartbeat=30, max_msg_size=1 << 24)
+    entry = (ws, request.cookies.get(COOKIE))
+
+    async def carry(source, target):
+        async for message in source:
+            if message.type == WSMsgType.BINARY:
+                await target.send_bytes(message.data)
+            elif message.type == WSMsgType.TEXT:
+                await target.send_str(message.data)
+        await target.close()
+
+    try:
+        await ws.prepare(request)
+        state(request).consoles.add(entry)
+        back = asyncio.ensure_future(carry(there, ws))
+        try:
+            await carry(ws, there)
+        finally:
+            back.cancel()
+    finally:
+        state(request).consoles.discard(entry)
+        await there.close()
+    return ws
+
+
 # --- updates and devices ----------------------------------------------------
 @routes.get("/api/system")
 async def system_state(request):
     st = state(request)
-    admin = st.auth.role(request["user"]) == "admin"
+    admin = request["role"] == "admin"
     updates, devices = await asyncio.gather(st.updates.status(admin), st.passthrough.overview(st.guests))
     return web.json_response({"updates": updates, "passthrough": devices})
 
@@ -418,13 +608,27 @@ async def guest_update(request):
 @routes.delete(GUEST)
 async def guest_delete(request):
     api, number = guest_api(request)
-    if number == VMID and state(request).apps.installed():
-        raise ApiError("Remove the installed apps before deleting the apps VM.")
+    if number == VMID and state(request).apps.old.installed():
+        raise ApiError("Move or remove the apps in this VM first, under App store.")
     with state(request).busy.hold(number, "deleting it"):
         await api.delete(number)
     await state(request).firewall.forget(number)
     await state(request).settle()
     return done()
+
+
+@routes.post(GUEST + "/move")
+async def guest_move(request):
+    st, body, (_, number) = state(request), await body_of(request), guest_api(request)
+    kind = "vm" if request.match_info["kind"] == "vms" else "container"
+    guest = next((g for g in st.guests if g["id"] == number and g["kind"] == kind), None)
+    if not guest or not st.cluster:
+        raise ApiError("There is no such guest.", 404)
+    st.busy.check(number)
+    node, mode = str(body.get("node")), body.get("mode", "off")
+    await st.moves.check(guest, node, mode)
+    title = f"Move {guest['name']} to {st.cluster.label(node)}"
+    return done(task=st.tasks.start(title, st.moves.send, guest, node, mode, str(body.get("storage") or "local")).id)
 
 
 # --- snapshots, backups and firewall of one guest --------------------------
@@ -494,12 +698,12 @@ async def guest_firewall_set(request):
 
 @routes.get("/api/firewall")
 async def server_firewall(request):
-    return web.json_response({**state(request).firewall.data["server"], "you": request.remote})
+    return web.json_response({**state(request).firewall.data["server"], "you": None if request["node"] else request.remote})
 
 
 @routes.put("/api/firewall")
 async def server_firewall_set(request):
-    await state(request).firewall.set_server(await body_of(request), request.remote)
+    await state(request).firewall.set_server(await body_of(request), None if request["node"] else request.remote)
     return done()
 
 
@@ -667,54 +871,92 @@ async def iso_delete(request):
 @routes.get("/api/apps")
 async def apps_list(request):
     st = state(request)
-    return web.json_response(await st.apps.overview(st.auth.role(request["user"]) == "admin"))
+    return web.json_response(await st.apps.overview(st.guests, request["role"] == "admin"))
 
 
-@routes.post("/api/apps/setup")
-async def apps_setup(request):
-    st = state(request)
-    spec = st.apps.parse_setup(await body_of(request))
-    if st.apps.busy or await st.apps.vm():
-        raise ApiError("The apps VM already exists or is being set up.", 409)
-    st.apps.busy = True
-    return done(task=st.tasks.start("Set up app store", st.apps.setup, spec).id)
+async def new_app(st, title, work, *args):
+    """Start a job that makes a container for an app. What a failed installation left can be looked at and removed."""
+    number = await st.next_id()
+
+    async def job(task):
+        try:
+            with st.busy.hold(number, "installing an app"):
+                await work(task, number, *args)
+        finally:
+            st.reserved.discard(number)
+            await st.refresh()
+
+    return done(id=str(number), task=st.tasks.start(title, job).id)
 
 
 @routes.post("/api/apps/custom")
 async def apps_custom(request):
     st = state(request)
     app, env = st.apps.prepare_custom(await body_of(request))
-    return done(task=st.tasks.start(f"Install {app['name']}", st.apps.deploy, app, env).id)
+    return await new_app(st, f"Install {app['name']}", st.apps.deploy, app, env)
 
 
 @routes.post("/api/apps/{name}/deploy")
 async def apps_deploy(request):
     st = state(request)
     app, env = st.apps.prepare(request.match_info["name"], await body_of(request))
-    return done(task=st.tasks.start(f"Install {app['name']}", st.apps.deploy, app, env).id)
+    return await new_app(st, f"Install {app['name']}", st.apps.deploy, app, env)
+
+
+@routes.post("/api/apps/{name}/move")
+async def apps_move(request):
+    """From the VM that older versions used into a container of its own."""
+    st, name = state(request), request.match_info["name"]
+    title = f"Move {st.apps.old.get(name)['name']} to its own container"
+    if any(t.title == title and t.state == "running" for t in st.tasks.items):
+        raise ApiError("This app is already being moved.", 409)
+    return await new_app(st, title, st.apps.move_old, name)
 
 
 @routes.post("/api/apps/{name}/action")
 async def apps_action(request):
     st, name = state(request), request.match_info["name"]
     action = str((await body_of(request)).get("action"))
-    if name not in st.apps.installed():
-        raise ApiError("That app is not installed.", 404)
-    return done(task=st.tasks.start(f"{action.capitalize()} {name}", st.apps.action, name, action).id)
+    if name.isdigit():
+        title = st.apps.meta(name)["name"]
+        st.busy.check(int(name))
+
+        async def job(task):
+            with st.busy.hold(int(name), f"{action} of {title}"):
+                await st.apps.action(task, name, action)
+            await st.refresh()
+    else:
+        title = st.apps.old.get(name)["name"]
+
+        async def job(task):
+            await st.apps.old.action(task, name, action)
+    return done(task=st.tasks.start(f"{action.capitalize()} {title}", job).id)
 
 
 @routes.get("/api/apps/{name}/logs")
 async def apps_logs(request):
-    return web.json_response({"text": await state(request).apps.logs(request.match_info["name"])})
+    name, apps = request.match_info["name"], state(request).apps
+    return web.json_response({"text": await (apps if name.isdigit() else apps.old).logs(name)})
 
 
 @routes.delete("/api/apps/{name}")
 async def apps_remove(request):
     st, name = state(request), request.match_info["name"]
-    if name not in st.apps.installed():
-        raise ApiError("That app is not installed.", 404)
-    wipe = request.query.get("data") == "delete"
-    return done(task=st.tasks.start(f"Remove {name}", st.apps.remove, name, wipe).id)
+    if name.isdigit():
+        title = st.apps.meta(name)["name"]
+        st.busy.check(int(name))
+
+        async def job(_task):
+            with st.busy.hold(int(name), f"removing {title}"):
+                await st.apps.remove(name)
+            await st.firewall.forget(int(name))
+            await st.refresh()
+    else:
+        title = st.apps.old.get(name)["name"]
+
+        async def job(_task):
+            await st.apps.old.remove(name)
+    return done(task=st.tasks.start(f"Remove {title}", job).id)
 
 
 # --- consoles ------------------------------------------------------------
@@ -725,7 +967,7 @@ async def vnc(request):
     ws = web.WebSocketResponse(heartbeat=30, max_msg_size=1 << 24)
     try:
         await ws.prepare(request)
-        entry = (ws, request.cookies.get(COOKIE))
+        entry = (ws, None if request["node"] else request.cookies.get(COOKIE))
         state(request).consoles.add(entry)
 
         async def outward():
@@ -751,7 +993,7 @@ async def terminal(request, argv):
     """Attach a program on a pseudo-terminal to a WebSocket."""
     ws = web.WebSocketResponse(heartbeat=30)
     await ws.prepare(request)
-    entry = (ws, request.cookies.get(COOKIE))
+    entry = (ws, None if request["node"] else request.cookies.get(COOKIE))
     state(request).consoles.add(entry)
     main, child = pty.openpty()
     env = {"TERM": "xterm-256color", "HOME": "/root", "LANG": "C.UTF-8",
@@ -838,10 +1080,19 @@ async def sampler(app):
         except Exception:
             log.exception("Could not refresh the guest list")
 
+    async def greet():
+        try:
+            await st.cluster.poll()
+            await st.moves.clean()
+        except Exception:
+            log.exception("Could not reach the cluster")
+
     async def loop():
-        looking = None
+        looking = greeting = None
         while True:
             await asyncio.sleep(3)
+            if greeting is None or greeting.done():
+                greeting = asyncio.ensure_future(greet())
             await refresh()
             await st.close_consoles()
             try:
@@ -850,19 +1101,29 @@ async def sampler(app):
                 log.exception("Could not check the backup schedules")
             if looking is None or looking.done():
                 looking = asyncio.ensure_future(st.updates.tick())
+            if st.apps.base_due():  # so that the first app installs without a wait
+                st.tasks.start("Prepare the app store", st.apps.prepare_base)
 
     st = app[STATE]
+
+    async def members_changed():
+        await st.firewall.set_members([m["address"] for n, m in st.cluster.members.items() if n != st.cluster.me])
+
+    st.cluster.changed = members_changed
     try:
+        await members_changed()
         await st.vms.fix_names()
         st.containers.fix_names()
         await st.storages.prepare()
         st.backups.clean()
+        st.moves.tidy()
     except Exception:
         log.exception("Could not finish the startup checks")
     await refresh()
     job = asyncio.create_task(loop())
     yield
     job.cancel()
+    await st.cluster.close()
 
 
 def make_app(st, background=True):
@@ -903,10 +1164,11 @@ def main():
     cert, key = asyncio.run(make_certificate())
     context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
     context.load_cert_chain(cert, key)
+    write_issue(cert)
     storages = Storages()
-    vms = VMs(storages)
-    st = State(vms, Containers(), System(version), Apps(vms, f"{LIB}/catalog"), Auth(), Tasks(),
-               storages, Firewall(), f"{DATA_DIR}/backup-jobs.json", Updates(version), Passthrough())
+    vms, containers = VMs(storages), Containers()
+    st = State(vms, containers, System(version), Apps(containers, vms, f"{LIB}/catalog"), Auth(), Tasks(),
+               storages, Firewall(), f"{DATA_DIR}/backup-jobs.json", Updates(version), Passthrough(), Cluster(os.uname().nodename))
     web.run_app(make_app(st), port=8006, ssl_context=context, access_log=None, print=None,
                 shutdown_timeout=3)
 

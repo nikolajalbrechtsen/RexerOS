@@ -14,8 +14,8 @@ import secrets
 import shutil
 import time
 
-from .apps import KEYS, ROOT as APPS_ROOT, VMID
 from .containers import LXC
+from .oldapps import KEYS, ROOT as APPS_ROOT, VMID
 from .util import ApiError, DATA_DIR, load_json, run, save_json
 
 FILE = f"{DATA_DIR}/backup-jobs.json"

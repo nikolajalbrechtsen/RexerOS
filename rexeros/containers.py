@@ -1,5 +1,6 @@
 """Linux containers (LXC), unprivileged by default. The LXC name is the container ID."""
 import asyncio
+import json
 import os
 import re
 import shutil
@@ -28,6 +29,17 @@ def parse_index(text):
         if len(part) >= 4 and part[2] == "amd64" and part[3] == "default" and part[0] in DISTROS:
             images.setdefault(part[0], set()).add(part[1])
     return {distro: sorted(images[distro], reverse=True) for distro in DISTROS if distro in images}
+
+
+_download = asyncio.Lock()
+
+
+async def make_from_image(name, conf, distro, release):
+    """Make a container from a downloaded system image. One at a time: the tool replaces its shared copy of the
+    image without looking whether somebody else is unpacking it."""
+    async with _download:
+        return await run("lxc-create", "-n", str(name), "-f", conf, "-t", "download", "--",
+                         "-d", distro, "-r", release, "-a", "amd64", timeout=1800)
 
 
 def build_config(ctid, name, cores, memory, mac):
@@ -65,17 +77,21 @@ def parse_config(text):
 
 
 def write_hostname(rootfs, name):
-    """Set the container's own name. It controls these files, so never follow its links."""
+    write_inside(rootfs, "hostname", f"{name}\n")
+
+
+def write_inside(rootfs, file, text):
+    """Fill a file in the container's /etc. It controls these files, so never follow its links."""
     fds = []
     try:
         fds.append(os.open(rootfs, os.O_RDONLY | os.O_DIRECTORY))
         fds.append(os.open("etc", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fds[0]))
-        fds.append(os.open("hostname", os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fds[1]))
+        fds.append(os.open(file, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fds[1]))
         if stat.S_ISREG(os.fstat(fds[2]).st_mode):
             os.truncate(fds[2], 0)
-            os.write(fds[2], f"{name}\n".encode())
+            os.write(fds[2], text.encode())
     except OSError:
-        pass  # an unusual image; the name still applies through lxc.uts.name
+        pass  # an unusual image; its name still applies through lxc.uts.name
     finally:
         for fd in fds:
             os.close(fd)
@@ -119,13 +135,14 @@ class Containers:
         info = {
             "id": ctid, "kind": "container", "name": conf.get("lxc.uts.name", str(ctid)),
             "status": "stopped", "cores": cores, "role": "user", "os": "linux",
+            "app": self._app(ctid),
             "memory": int(conf.get("lxc.cgroup2.memory.max", 0)),
             "bridge": conf.get("lxc.net.0.link"), "mac": conf.get("lxc.net.0.hwaddr"),
             "autostart": os.path.exists(
                 f"/etc/systemd/system/multi-user.target.wants/lxc@{ctid}.service"),
             "cpu": 0.0, "memory_used": 0, "ip": None,
         }
-        _, text = await run("lxc-info", "-n", str(ctid), "-H", "-s", "-i", "-S", check=False)
+        _, text = await run("lxc-info", "-n", str(ctid), "-H", "-s", "-i", "-S", "-p", check=False)
         fields = {}
         for line in text.splitlines():
             key, sep, value = line.partition(":")
@@ -134,7 +151,10 @@ class Containers:
         if fields.get("State") == ["RUNNING"]:
             info["status"] = "running"
             info["iface"] = fields.get("Link", [None])[0]
-            info["ip"] = next((a for a in fields.get("IP", []) if "." in a), None)
+            found = [a for a in fields.get("IP", []) if "." in a]
+            if info["app"] or len(found) > 1:  # Docker inside has networks of its own
+                found = await self._address(fields.get("PID", [""])[0])
+            info["ip"] = found[0] if found else None
             info["memory_used"] = int(fields.get("Memory use", ["0"])[0] or 0)
             now, ns = time.monotonic(), int(fields.get("CPU use", ["0"])[0] or 0)
             last = self._cpu.get(ctid)
@@ -144,6 +164,25 @@ class Containers:
         else:
             self._cpu.pop(ctid, None)
         return info
+
+    @staticmethod
+    def _app(ctid):
+        """Which store app this container holds, if any."""
+        try:
+            with open(f"{LXC}/{int(ctid)}/app.json", encoding="utf-8") as handle:
+                return json.load(handle).get("app")
+        except (OSError, ValueError):
+            return None
+
+    @staticmethod
+    async def _address(pid):
+        if not pid.isdigit():
+            return []
+        code, out = await run("nsenter", "-t", pid, "-n", "ip", "-j", "-4", "addr", "show", "dev", "eth0", check=False)
+        try:
+            return [] if code else [a["local"] for link in json.loads(out) for a in link.get("addr_info", [])]
+        except (ValueError, KeyError):
+            return []
 
     async def list(self):
         found = await asyncio.gather(*(self._describe(i) for i in self.ids()), return_exceptions=True)
@@ -171,8 +210,7 @@ class Containers:
             handle.write(build_config(ctid, spec["name"], spec["cores"], spec["memory"], mac))
         task.say(f"Downloading {spec['distro']} {spec['release']}")
         try:
-            _, out = await run("lxc-create", "-n", str(ctid), "-f", conf, "-t", "download", "--",
-                               "-d", spec["distro"], "-r", spec["release"], "-a", "amd64", timeout=1800)
+            _, out = await make_from_image(ctid, conf, spec["distro"], spec["release"])
         finally:
             os.unlink(conf)
         task.say(out.strip()[-800:])
@@ -263,17 +301,26 @@ class Containers:
         if running:
             await run("lxc-freeze", "-n", str(ctid))
         try:
-            await run("tar", "-C", f"{LXC}/{int(ctid)}", "--numeric-owner", "--xattrs", "--xattrs-include=*", "--acls",
-                      "-S", "-I", "zstd -T0 -3", "-cf", target + ".part", ".", timeout=24 * 3600)
+            await self.pack(f"{LXC}/{int(ctid)}", target)
+        finally:
+            if running:
+                await run("lxc-unfreeze", "-n", str(ctid))
+
+    @staticmethod
+    def pack_command(folder, target):
+        return ["tar", "-C", folder, "--numeric-owner", "--xattrs", "--xattrs-include=*", "--acls", "-S",
+                "-I", "zstd -T0 -3", "-cf", target, "."]
+
+    async def pack(self, folder, target):
+        try:
+            await run(*self.pack_command(folder, target + ".part"), timeout=24 * 3600)
             os.replace(target + ".part", target)
         finally:
             if os.path.exists(target + ".part"):
                 os.unlink(target + ".part")
-            if running:
-                await run("lxc-unfreeze", "-n", str(ctid))
 
-    async def import_(self, archive, ctid, same):
-        """Unpack a container, replacing the one with this ID if there is one."""
+    async def import_(self, archive, ctid, same, name=None):
+        """Unpack a container, replacing the one with this ID if there is one. A name makes it a new one."""
         folder, new, old = f"{LXC}/{int(ctid)}", f"{LXC}/{int(ctid)}.new", f"{LXC}/{int(ctid)}.old"
         exists = os.path.exists(folder)
         if exists and await self._running(ctid):
@@ -286,10 +333,12 @@ class Containers:
             with open(f"{new}/config", encoding="utf-8") as handle:
                 lines = handle.read().splitlines()
             values = parse_config("\n".join(lines))
-            name = values.get("lxc.uts.name", "container")
+            wanted, name = name, values.get("lxc.uts.name", "container")
             fixed = {"lxc.rootfs.path": f"dir:{folder}/rootfs", "lxc.net.0.veth.pair": f"ct{int(ctid)}"}
-            if not same:
-                name = f"{name[:55]}-copy"
+            if wanted or not same:
+                name = wanted or f"{name[:55]}-copy"
+                # Its own identity, which also decides the address it is given.
+                await asyncio.to_thread(write_inside, f"{new}/rootfs", "machine-id", "")
                 fixed["lxc.net.0.hwaddr"] = new_mac()
             fixed["lxc.uts.name"] = name
             lines = [ln for ln in lines if ln.partition("=")[0].strip() not in fixed]

@@ -15,7 +15,7 @@ from aiohttp import web
 ROOT = pathlib.Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
-from rexeros import apps, auth, backups, containers, firewall, passthrough, server, storage, updates, util, vms  # noqa: E402
+from rexeros import apps, auth, backups, cluster, containers, firewall, oldapps, passthrough, server, storage, updates, util, vms  # noqa: E402
 from rexeros.auth import Auth  # noqa: E402
 
 HEAD = {"X-RexerOS": "1"}
@@ -50,13 +50,14 @@ class FakeSystem:
         pass
 
     def info(self):
-        return {"hostname": "test"}
+        return {"hostname": "test", "cpu_id": "same"}
 
 
 @pytest.fixture
 async def client(aiohttp_client, tmp_path, monkeypatch):
     monkeypatch.setattr(server, "ISOS", str(tmp_path))
-    monkeypatch.setattr(apps, "ROOT", str(tmp_path / "apps"))
+    monkeypatch.setattr(oldapps, "ROOT", str(tmp_path / "apps"))
+    monkeypatch.setattr(apps, "LXC", str(tmp_path / "lxc"))
     fake = FakeVMs()
     login = Auth(check=lambda user, password: password == "right", path=str(tmp_path / "users.json"))
     monkeypatch.setattr(storage, "DATA_DIR", str(tmp_path / "data"))
@@ -66,7 +67,8 @@ async def client(aiohttp_client, tmp_path, monkeypatch):
         return 0, ""
 
     monkeypatch.setattr(firewall, "run", nft)
-    st = server.State(fake, FakeContainers(), FakeSystem(), apps.Apps(fake, str(ROOT / "catalog")), login, util.Tasks(),
+    cts = FakeContainers()
+    st = server.State(fake, cts, FakeSystem(), apps.Apps(cts, fake, str(ROOT / "catalog")), login, util.Tasks(),
                       storage.Storages(str(tmp_path / "s.json")), firewall.Firewall(str(tmp_path / "f.json")),
                       str(tmp_path / "jobs.json"),
                       updates.Updates("0.3.0", str(tmp_path / "u.json"), str(tmp_path / "update"), str(tmp_path / "token")),
@@ -94,7 +96,7 @@ async def test_every_api_route_needs_a_session(client):
             continue
         path = re.sub(r"\{kind[^}]*\}", "vms", path)
         path = re.sub(r"\{[^}]*\}", "100", path)
-        reply = await client.request(route.method, path, headers=HEAD)
+        reply = await client.request(route.method.replace("*", "GET"), path, headers=HEAD)
         assert reply.status == 401, (route.method, path)
         checked += 1
     assert checked > 20
@@ -245,11 +247,40 @@ def test_env_rejects_extra_lines():
         apps.make_env(app, {"settings": {"A": "x\nB=1"}})
 
 
-def test_cloud_config_is_yaml():
-    text = apps.cloud_config("ssh-ed25519 AAA", "-----BEGIN\nkey\n-----END\n", "ssh-ed25519 BBB")
-    data = yaml.safe_load(text)
-    assert text.startswith("#cloud-config\n")
-    assert data["ssh_keys"]["ed25519_private"].count("\n") == 3 and data["ssh_pwauth"] is False
+def test_app_state():
+    on, off = {"status": "running"}, {"status": "stopped"}
+    assert apps.app_state(off, None) == "stopped" and apps.app_state(on, None) == "unknown"
+    assert apps.app_state(on, ["running", "exited 0"]) == "running" and apps.app_state(on, []) == "stopped"
+    assert apps.app_state(on, ["running", "restarting"]) == "partial" and apps.app_state(on, ["exited"]) == "stopped"
+
+
+async def test_app_passwords_are_for_admins(client, tmp_path):
+    """An app belongs to its container: listed from there, with its passwords shown to administrators only."""
+    (tmp_path / "lxc/105").mkdir(parents=True)
+    app = CATALOG["pihole"]
+    env = apps.make_env(app, {})
+    util.save_json(str(tmp_path / "lxc/105/app.json"), apps.Apps.describe(app, env))
+    client.st.guests = [{"id": 105, "kind": "container", "name": "pihole", "app": "pihole", "status": "stopped", "ip": None},
+                        {"id": 106, "kind": "container", "name": "plain", "app": None, "status": "stopped", "ip": None}]
+    head = await sign_in(client)
+    found = (await (await client.get("/api/apps", headers=head)).json())["installed"]
+    assert [a["id"] for a in found] == ["105"] and found[0]["env"]["ADMIN_PASSWORD"] == env["ADMIN_PASSWORD"]
+    await client.post("/api/users", json={"name": "anna", "password": "longenough", "role": "operator"}, headers=head)
+    text = await (await client.get("/api/apps", headers=await sign_in(client, "anna", "longenough"))).text()
+    assert env["ADMIN_PASSWORD"] not in text
+    for name in ("999", "nothing", "..%2f105"):
+        assert (await client.delete(f"/api/apps/{name}", headers=head)).status == 404
+
+
+def test_base_is_made_again_after_a_month(tmp_path, monkeypatch):
+    base = tmp_path / "base"
+    monkeypatch.setattr(apps, "BASE", str(base))
+    store = apps.Apps(None, None, str(ROOT / "catalog"))
+    assert store.base_due()
+    base.write_text("x")
+    assert not store.base_due() and store.base_due(base.stat().st_mtime + 31 * 86400)
+    store._again = base.stat().st_mtime + 40 * 86400  # it failed a moment ago
+    assert not store.base_due(base.stat().st_mtime + 31 * 86400)
 
 
 async def test_custom_app_rules(client):
@@ -279,7 +310,8 @@ async def test_roles(client):
         allowed[role] = set()
         for route in client.app.router.routes():
             path = route.resource.canonical
-            if not path.startswith("/api/") or path in ("/api/login", "/api/logout") or route.method == "HEAD":
+            if (not path.startswith(("/api/", )) or path.startswith("/api/peer/") or path in ("/api/login", "/api/logout")
+                    or route.method in ("HEAD", "*")):
                 continue
             url = re.sub(r"\{[^}]*\}", "100", path.replace("{kind}", "vms"))
             reply = await client.request(route.method, url, headers=mine)
@@ -298,7 +330,7 @@ async def test_roles(client):
 
 
 def test_access_table_names_real_routes():
-    real = {(r.method, r.path.replace("{kind:vms|containers}", "{kind}").replace(r"{id:\d{1,9}}", "{id}"))
+    real = {(r.method, r.path.replace("{kind:vms|containers}", "{kind}").replace(r"{id:\d{1,9}}", "{id}").replace("{path:.+}", "{path}"))
             for r in server.routes}
     assert set(server.ACCESS) <= real
 
@@ -634,3 +666,217 @@ def test_waiting_updates(tmp_path):
     assert up.waiting() == {"version": "0.3.2", "packages": 1}
     up.data["latest"] = {"version": "0.3.1"}  # already installed
     assert up.waiting()["version"] is None
+
+
+# --- version 0.4: clusters ------------------------------------------------------
+@pytest.fixture
+async def pair(tmp_path, monkeypatch):
+    """Two servers with their own certificates, talking over real TLS on two loopback addresses."""
+    import socket
+    import ssl
+    from aiohttp.test_utils import TestClient, TestServer
+    from aiohttp import TCPConnector
+    with socket.socket() as free:
+        free.bind(("127.0.0.2", 0))
+        monkeypatch.setattr(cluster, "PORT", free.getsockname()[1])
+    monkeypatch.setattr(storage, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(firewall, "RULES", str(tmp_path / "rules.nft"))
+    monkeypatch.setattr(oldapps, "ROOT", str(tmp_path / "apps"))
+
+    async def nft(*_argv, **_options):
+        return 0, ""
+
+    monkeypatch.setattr(firewall, "run", nft)
+    made = []
+    for number, name in ((2, "one"), (3, "two")):
+        home = tmp_path / name
+        home.mkdir()
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                        "-subj", f"/CN={name}", "-keyout", home / "key", "-out", home / "cert"], check=True, capture_output=True)
+        context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        context.load_cert_chain(home / "cert", home / "key")
+        fake, cts = FakeVMs(), FakeContainers()
+        st = server.State(fake, cts, FakeSystem(), apps.Apps(cts, fake, str(ROOT / "catalog")),
+                          Auth(check=lambda _user, password, right=name: password == right, path=str(home / "users.json")), util.Tasks(),
+                          storage.Storages(str(home / "s.json")), firewall.Firewall(str(home / "f.json")), str(home / "jobs.json"),
+                          None, None, cluster.Cluster(name, str(home / "cluster.json"), str(home / "cert")))
+        web_server = TestServer(server.make_app(st, background=False), host=f"127.0.0.{number}", port=cluster.PORT, scheme="https")
+        await web_server.start_server(ssl=context)
+        client = TestClient(web_server, connector=TCPConnector(ssl=False))
+        client.st, client.address = st, f"127.0.0.{number}"
+        made.append(client)
+    yield made
+    for client in made:
+        await client.st.cluster.close()
+        await client.close()
+
+
+async def join(one, two, head):
+    found = await (await one.post("/api/cluster/look", json={"address": two.address}, headers=head)).json()
+    reply = await one.post("/api/cluster/members", json={**found, "password": "two"}, headers=head)
+    assert reply.status == 200, await reply.text()
+    # On loopback the first server seems to come from 127.0.0.1.
+    await two.st.cluster.set_address(one.st.cluster.me, one.address)
+    await one.st.cluster.poll()
+    await two.st.cluster.poll()
+    return found
+
+
+async def test_adding_a_server(pair):
+    one, two = pair
+    head = await sign_in(one, password="one")
+    found = await (await one.post("/api/cluster/look", json={"address": f"https://{two.address}:{cluster.PORT}/"}, headers=head)).json()
+    assert found["fingerprint"] == two.st.cluster.fingerprint()
+    for change in ({"password": "wrong"}, {"password": "two", "fingerprint": "ab" * 32}, {"password": "two", "fingerprint": "x"}):
+        reply = await one.post("/api/cluster/members", json={**found, **change}, headers=head)
+        assert reply.status in (400, 502), change
+        assert not one.st.cluster.data and not two.st.cluster.data
+    assert (await one.post("/api/cluster/look", json={"address": one.address}, headers=head)).status == 400  # itself
+    await join(one, two, head)
+    a, b = one.st.cluster, two.st.cluster
+    assert a.data["secret"] == b.data["secret"] and a.me != b.me and set(a.members) == set(b.members) == {a.me, b.me}
+    assert a.status[b.me]["online"] and b.status[a.me]["online"] and a.label(b.me) == "test"
+    assert not two.st.auth._sessions  # it signed out again
+    reply = await one.post("/api/cluster/members", json={**found, "password": "two"}, headers=head)
+    assert reply.status == 400  # already in it
+
+
+async def test_managing_another_server(pair):
+    one, two = pair
+    head = await sign_in(one, password="one")
+    await join(one, two, head)
+    base = f"/api/nodes/{two.st.cluster.me}"
+    seen = await (await one.get(f"{base}/overview", headers=head)).json()
+    assert seen["user"] == "root" and seen["cluster"]["me"] == two.st.cluster.me
+    made = await one.post(f"{base}/vms", json={"name": "there", "start": False}, headers=head)
+    assert made.status == 200 and [v["name"] for v in two.st.vms.made.values()] == ["there"] and not one.st.vms.made
+    body = b"x" * 3_000_000  # larger than a JSON request may be
+    server.ISOS, before = str(two.st.storages.folder("local", "images")), server.ISOS
+    try:
+        assert (await one.put(f"{base}/isos/a.iso", data=body, headers=head)).status == 200
+        assert (pathlib.Path(server.ISOS) / "a.iso").read_bytes() == body
+    finally:
+        server.ISOS = before
+    # Sessions, the cluster and the servers' own calls are out of reach this way, however the path is written.
+    for path in ("account/password", "cluster/leave", "logout", "peer/leave", "x/../cluster/leave", "%63luster/leave", "nodes/x/power"):
+        reply = await one.post(f"{base}/{path}", json={}, headers=head)
+        assert reply.status in (401, 403, 404, 502), path
+    assert two.st.cluster.data and one.st.auth.user(head["Cookie"].partition("=")[2])
+    # The role from the first server counts on the second.
+    await one.post("/api/users", json={"name": "anna", "password": "longenough", "role": "operator"}, headers=head)
+    anna = await sign_in(one, "anna", "longenough")
+    assert (await one.get(f"{base}/overview", headers=anna)).status == 200
+    assert (await one.post(f"{base}/vms/100/action", json={"action": "start"}, headers=anna)).status == 200
+    assert (await one.post(f"{base}/vms", json={"name": "no"}, headers=anna)).status == 403
+    assert (await one.get(f"{base}/users", headers=anna)).status == 403
+
+
+async def test_forged_members_are_refused(pair):
+    one, two = pair
+    head = await sign_in(one, password="one")
+    await join(one, two, head)
+    a, b = one.st.cluster, two.st.cluster
+    good = a.target(b.me, "/api/overview", "root", "admin")[1]["headers"]
+    assert (await two.get("/api/overview", headers=good)).status == 200
+    backwards = b.target(a.me, "/", "root", "admin")[1]["headers"]["X-RexerOS-Token"]
+    for change in ({"X-RexerOS-Token": "0" * 64}, {"X-RexerOS-Token": backwards}, {"X-RexerOS-From": b.me}, {"X-RexerOS-From": ""}):
+        assert (await two.get("/api/overview", headers={**good, **change})).status == 401, change
+    for change in ({"X-RexerOS-Role": "king"}, {"X-RexerOS-User": "a b"}):
+        assert (await two.get("/api/overview", headers={**good, **change})).status == 403
+    assert (await two.post("/api/peer/hello", json={}, headers=await sign_in(two, password="two"))).status == 401
+    assert (await two.post("/api/peer/hello", json={}, headers=good)).status == 401  # on behalf of a user
+
+
+async def test_removing_a_server(pair):
+    one, two = pair
+    head = await sign_in(one, password="one")
+    await join(one, two, head)
+    a, b = one.st.cluster, two.st.cluster
+    kept = a.target(b.me, "/api/overview", "root", "admin")[1]["headers"]
+    reply = await one.delete(f"/api/cluster/members/{b.me}", headers=head)
+    assert reply.status == 200 and (await reply.json())["told"]
+    assert not a.data and not b.data and (await two.get("/api/overview", headers=kept)).status == 401
+    await join(one, two, head)  # and it can come back
+    # A server that was removed while off finds itself locked out.
+    old = dict(b.data)
+    a_id = a.me
+    await one.delete(f"/api/cluster/members/{b.me}", headers=head)
+    b.data = old
+    await b.poll()
+    assert b.status[a_id]["online"] is False
+
+
+async def test_changes_spread_to_every_member(tmp_path):
+    ids = ["a" * 8, "b" * 8]
+    members = {n: {"name": n, "address": "10.0.0.1", "fingerprint": "f" * 64} for n in ids}
+    c = cluster.Cluster("x", str(tmp_path / "c.json"))
+    c.data = {"id": "1" * 16, "me": ids[0], "secret": "2" * 64, "rev": 3, "members": members}
+    newer = {"id": "1" * 16, "secret": "3" * 64, "rev": 4, "members": members}
+    for bad in ({**newer, "id": "9" * 16}, {**newer, "rev": 3}, {**newer, "members": {ids[1]: members[ids[1]]}}):
+        await c.adopt(bad)
+        assert c.data["rev"] == 3
+    await c.adopt(newer)
+    assert c.data["secret"] == "3" * 64 and util.load_json(str(tmp_path / "c.json"), {})["rev"] == 4
+    with pytest.raises(util.ApiError):
+        await c.adopt({"id": "nonsense"})
+    # A member that moved to another address is found again, but only when the known one is dead.
+    await c.heard_from(ids[1], "::ffff:10.0.0.9")
+    assert c.members[ids[1]]["address"] == "10.0.0.1"
+    c.status[ids[1]] = {"online": False}
+    await c.heard_from(ids[1], "::ffff:10.0.0.9")
+    assert c.members[ids[1]]["address"] == "10.0.0.9"
+
+
+@pytest.mark.parametrize("text, result", [("192.168.1.5", "192.168.1.5"), (" https://192.168.1.5:8006/ ", "192.168.1.5"),
+                                          ("fe80::1", "fe80::1"), ("https://[fd00::5]:8006", "fd00::5"), ("rexer-02.lan", "rexer-02.lan"),
+                                          ("192.168.1.555", None), ("a/b", None), ("user@host", None), ("", None), ("-x", None)])
+def test_server_addresses(text, result):
+    if result:
+        assert cluster.check_address(text) == result
+    else:
+        with pytest.raises(util.ApiError):
+            cluster.check_address(text)
+
+
+def test_members_pass_the_firewall():
+    data = {"server": {"enabled": True, "source": "192.168.1.9/32", "rules": []}, "guests": {}}
+    text = firewall.build(data, {}, ["192.168.1.51", "fd00::5"])
+    assert "ip saddr 192.168.1.51 tcp dport 8006 accept" in text and "ip6 saddr fd00::5 tcp dport 8006 accept" in text
+
+
+def test_portable_processor_and_moved_definition():
+    spec = vms.parse_create({"name": "a", "cpu_type": "portable", "firmware": "uefi"})
+    root = ET.fromstring(vms.build_xml(100, {**spec, "disk_path": "/x/100.qcow2"}))
+    assert root.find("cpu").get("mode") == "custom" and len(root.findall("cpu/feature")) == len(vms.PORTABLE)
+    assert root.find("os/firmware/feature").attrib == {"enabled": "no", "name": "enrolled-keys"}
+    vms.set_cpu_type(root, "host")
+    assert root.find("cpu").attrib == {"mode": "host-passthrough"} and not len(root.find("cpu"))
+    ET.SubElement(root.find("os"), "nvram").text = "/var/lib/libvirt/qemu/nvram/100_VARS.fd"
+    moved = ET.fromstring(vms.moved_xml(ET.tostring(root, encoding="unicode"), 107, "/pool/107.qcow2"))
+    assert moved.find("devices/disk[@device='disk']/source").get("file") == "/pool/107.qcow2"
+    assert moved.find("devices/interface/target").get("dev") == "vm107" and moved.findtext("name") == "100"
+    assert moved.findtext("os/nvram").endswith("/107_VARS.fd")
+
+
+async def test_a_moved_guest_keeps_its_id_when_free(client):
+    st = client.st
+    assert await st.next_id(105) == 105 and await st.next_id(105) != 105  # held by the first
+    assert await st.next_id(100) != 100  # a container has it
+
+
+async def test_images_are_unpacked_one_at_a_time(monkeypatch):
+    """The store fetches Debian by itself, perhaps while somebody makes a Debian container."""
+    now, most = 0, 0
+
+    async def fake_run(*argv, **_options):
+        nonlocal now, most
+        assert argv[0] == "lxc-create"
+        now += 1
+        most = max(most, now)
+        await asyncio.sleep(0.01)
+        now -= 1
+        return 0, ""
+
+    monkeypatch.setattr(containers, "run", fake_run)
+    await asyncio.gather(*(containers.make_from_image(n, "conf", "debian", "trixie") for n in ("app-base", 100, 101)))
+    assert most == 1

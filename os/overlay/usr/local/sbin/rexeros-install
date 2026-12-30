@@ -41,8 +41,9 @@ disks() {  # whole, writable disks of 16 GB or more, without the install medium
     # A USB stick can be mounted as a partition or as a whole disk
     live=$(lsblk -snro NAME,TYPE "$(findmnt -no SOURCE /run/live/medium)" 2>/dev/null | awk '$2 == "disk" {print $1; exit}' || true)
     while read -r name size type ro model; do
+        model=${model//\\x20/ }
         [ "$type" = disk ] && [ "$ro" = 0 ] && [ "$name" != "$live" ] && ((size >= 16000000000)) || continue
-        printf '/dev/%s\t%s GB %s\n' "$name" "$((size / 1000000000))" "${model:-disk}"
+        printf '/dev/%s\t%s GB %s\n' "$name" "$((size / 1000000000))" "${model:-disk}"  # lsblk writes spaces as \x20
     done < <(lsblk -bdnro NAME,SIZE,TYPE,RO,MODEL)
 }
 nics() {  # wired cards; a wireless card cannot carry the VMs' traffic

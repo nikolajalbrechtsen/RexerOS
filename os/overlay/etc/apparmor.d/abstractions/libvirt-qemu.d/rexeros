@@ -1,0 +1,2 @@
+  # Sockets that VMs use while they move to another server.
+  /run/rexeros-move/** rw,

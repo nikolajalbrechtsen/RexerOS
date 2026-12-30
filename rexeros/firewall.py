@@ -51,8 +51,8 @@ def rule_lines(rules):
     return [f"    {match(r['source'])}{r['protocol']} dport {r['ports']} accept" for r in rules]
 
 
-def build(data, names):
-    """The complete rule set. names maps guest ID to the interfaces that lead to it."""
+def build(data, names, members=()):
+    """The complete rule set. names maps guest ID to the interfaces that lead to it; members are the cluster's servers."""
     lines = ["table inet rexeros", "delete table inet rexeros", "table bridge rexeros", "delete table bridge rexeros"]
     server = data["server"]
     lines += ["table inet rexeros {", "  chain input {", "    type filter hook input priority 0; policy accept;"]
@@ -60,7 +60,8 @@ def build(data, names):
         lines += ["    iifname lo accept", "    ct state established,related accept", "    ct state invalid drop",
                   "    meta l4proto { icmp, ipv6-icmp } accept", "    udp sport 67 udp dport 68 accept",
                   "    udp sport 547 udp dport 546 accept",
-                  f"    {match(server['source'])}tcp dport {PORTS} accept", *rule_lines(server["rules"]), "    drop"]
+                  f"    {match(server['source'])}tcp dport {PORTS} accept",
+                  *(f"    {match(a)}tcp dport {PORTS} accept" for a in members), *rule_lines(server["rules"]), "    drop"]
     lines += ["  }", "}", "table bridge rexeros {"]
     # Also guests that are missing from the list: a firewall must not open because a guest is slow to answer.
     active = {int(n): g for n, g in data["guests"].items() if g["enabled"]}
@@ -82,7 +83,7 @@ class Firewall:
     def __init__(self, path=FILE):
         self._path = path
         self.data = load_json(path, {"server": {"enabled": False, "source": "", "rules": []}, "guests": {}})
-        self._names = {}
+        self._names, self._members = {}, []
 
     def guest(self, number):
         return self.data["guests"].get(str(number), {"enabled": False, "rules": []})
@@ -95,12 +96,23 @@ class Firewall:
             await self._apply(self.data, names)
 
     async def _apply(self, data, names):
-        text = build(data, names)
+        text = build(data, names, self._members)
         await run("nft", "-f", "-", stdin=text)
         with open(RULES + ".new", "w", encoding="ascii") as handle:
             handle.write(text)
         os.replace(RULES + ".new", RULES)
         self._names = names
+
+    async def set_members(self, addresses):
+        """The cluster's other servers always reach the dashboard's port."""
+        found = []
+        for address in addresses:
+            try:
+                found.append(str(ipaddress.ip_address(address)))
+            except ValueError:
+                pass  # a host name; it needs a rule of its own
+        self._members = sorted(found)
+        await self._apply(self.data, self._names)
 
     async def _change(self, data):
         await self._apply(data, self._names)  # refused rules are never saved
@@ -109,7 +121,7 @@ class Firewall:
 
     async def set_server(self, body, client):
         source = check_source(body.get("source"))
-        if body.get("enabled") and source:
+        if client and body.get("enabled") and source:
             address = ipaddress.ip_address(client.partition("%")[0])
             address = getattr(address, "ipv4_mapped", None) or address
             if address not in ipaddress.ip_network(source):

@@ -21,6 +21,8 @@ FIRMWARE = ("bios", "uefi")
 NVRAM = "/var/lib/libvirt/qemu/nvram"
 TPM = "/var/lib/libvirt/swtpm"
 NS = "https://rexeros.local/vm/1"
+# What every 64-bit processor since about 2011 can do, so that VMs can move between different ones.
+PORTABLE = ("aes", "pclmuldq", "pni", "popcnt", "ssse3", "sse4.1", "sse4.2")
 
 
 def build_xml(vmid, spec, kvm=True):
@@ -43,6 +45,8 @@ def build_xml(vmid, spec, kvm=True):
     add(dom, "vcpu", spec["cores"])
     os_node = add(dom, "os", **({"firmware": "efi"} if spec["firmware"] == "uefi" else {}))
     add(os_node, "type", "hvm", arch="x86_64", machine="q35")
+    if spec["firmware"] == "uefi" and not windows:  # Secure Boot would refuse systems without Microsoft's signature
+        add(add(os_node, "firmware"), "feature", enabled="no", name="enrolled-keys")
     features = add(dom, "features")
     add(features, "acpi")
     add(features, "apic")
@@ -51,10 +55,7 @@ def build_xml(vmid, spec, kvm=True):
         add(hyperv, "relaxed", state="on")
         add(hyperv, "vapic", state="on")
         add(hyperv, "spinlocks", state="on", retries="8191")
-    if kvm:
-        add(dom, "cpu", mode="host-passthrough")
-    else:
-        add(dom, "cpu", mode="maximum")
+    set_cpu_type(dom, "portable" if spec.get("cpu_type") == "portable" else "host" if kvm else "maximum")
     clock = add(dom, "clock", offset="localtime" if windows else "utc")
     if windows and kvm:
         add(clock, "timer", name="hypervclock", present="yes")
@@ -104,6 +105,37 @@ def build_xml(vmid, spec, kvm=True):
     return ET.tostring(dom, encoding="unicode")
 
 
+def set_cpu_type(root, kind):
+    cpu = root.find("cpu")
+    if cpu is None:
+        cpu = ET.SubElement(root, "cpu")
+    topology = cpu.find("topology")
+    cpu.clear()
+    if kind == "portable":
+        cpu.attrib.update(mode="custom", match="exact", check="none")
+        ET.SubElement(cpu, "model", fallback="forbid").text = "qemu64"
+        for name in PORTABLE:
+            ET.SubElement(cpu, "feature", policy="require", name=name)
+    else:
+        cpu.set("mode", "maximum" if kind == "maximum" else "host-passthrough")
+    if topology is not None:
+        cpu.append(topology)
+
+
+def moved_xml(text, number, disk):
+    """The definition of a VM for the server it moves to."""
+    root = ET.fromstring(text)
+    for node in root.findall("devices/disk[@device='disk']"):
+        node.find("source").set("file", disk)
+    target = root.find("devices/interface/target")
+    if target is not None:
+        target.set("dev", f"vm{number}")
+    nvram = root.find("os/nvram")
+    if nvram is not None and nvram.text:
+        nvram.text = f"{NVRAM}/{number}_VARS.fd"
+    return ET.tostring(root, encoding="unicode")
+
+
 def pci_devices(root):
     """Addresses of the PCI devices given to a VM."""
     parts = [n.attrib for n in root.findall("devices/hostdev[@type='pci']/source/address")]
@@ -137,6 +169,7 @@ def parse_create(body):
         "memory": check_int(body, "memory", 128, 4 * 1024 * 1024, 2048),
         "disk": check_int(body, "disk", 1, 65536, 32),
         "iso": check_iso(iso) if iso else None,
+        "cpu_type": check_choice(body.get("cpu_type", "host"), ("host", "portable"), "Processor type"),
         "storage": str(body.get("storage") or "local"),
         "autostart": bool(body.get("autostart", False)),
         "start": bool(body.get("start", True)),
@@ -199,6 +232,7 @@ class VMs:
             "iface": root.find("devices/interface/target").get("dev")
                      if status != "stopped" and root.find("devices/interface/target") is not None else None,
             "pci": pci_devices(root),
+            "cpu_type": "portable" if root.find("cpu[@mode='custom']") is not None else "host",
             "disk_path": disk.get("file") if disk is not None else None,
             "cpu": 0.0, "memory_used": 0, "disk_size": 0, "disk_used": 0, "ip": None, "uptime": 0,
         }
@@ -318,6 +352,8 @@ class VMs:
             if iso and not os.path.isfile(f"{ISOS}/{check_iso(iso)}"):
                 raise ApiError("That installation image is not on the server.")
             change["iso"] = iso
+        if "cpu_type" in body:
+            change["cpu_type"] = check_choice(body["cpu_type"], ("host", "portable"), "Processor type")
         if "pci" in body:
             change["pci"] = body["pci"]  # checked by Passthrough.for_vm
         await self._call(self._sync_update, vmid, change)
@@ -330,6 +366,10 @@ class VMs:
         if active and (change.get("cores", cores_now) != cores_now
                        or change.get("memory", mem_now) != mem_now):
             raise ApiError("Shut the VM down before changing CPU or memory.")
+        if "cpu_type" in change and (root.find("cpu[@mode='custom']") is not None) != (change["cpu_type"] == "portable"):
+            if active:
+                raise ApiError("Shut the VM down before changing its processor type.")
+            set_cpu_type(root, change["cpu_type"])
         if "pci" in change:
             if active:
                 raise ApiError("Shut the VM down before changing its devices.")
@@ -506,6 +546,74 @@ class VMs:
         if os.path.isdir(f"{TPM}/{uuid}"):  # holds disk encryption keys of Windows guests
             await run("tar", "-C", f"{TPM}/{uuid}", "--numeric-owner", "-cf", f"{folder}/tpm.tar", ".")
 
+    async def bundle(self, vmid, folder):
+        """Everything of a VM that is off, with its snapshots, as files and links in an empty folder."""
+        path, active = await self._disk(vmid)
+        if active:
+            raise ApiError("Shut the VM down first.")
+        text = await self.definition(vmid)
+        with open(f"{folder}/domain.xml", "w", encoding="utf-8") as handle:
+            handle.write(text)
+        root = ET.fromstring(text)
+        seed = f"{os.path.dirname(path)}/{int(vmid)}-seed.iso"
+        for source, name in ((path, "disk.qcow2"), (root.findtext("os/nvram"), "nvram.fd"), (seed, "seed.iso")):
+            if source and os.path.exists(source):
+                os.symlink(source, f"{folder}/{name}")
+        tpm = f"{TPM}/{root.findtext('uuid')}"
+        if os.path.isdir(tpm):
+            await run("tar", "-C", tpm, "--numeric-owner", "-cf", f"{folder}/tpm.tar", ".")
+
+    async def migrate(self, task, vmid, number, disk, sockets):
+        """Move a running VM. The three sockets lead to the other server: its libvirt, and QEMU for memory and disk."""
+        def details():
+            dom = self._domain(vmid)
+            return (dom.UUIDString(), ET.fromstring(dom.XMLDesc()).findtext("os/nvram"),
+                    dom.XMLDesc(libvirt.VIR_DOMAIN_XML_MIGRATABLE | libvirt.VIR_DOMAIN_XML_SECURE),
+                    dom.XMLDesc(libvirt.VIR_DOMAIN_XML_MIGRATABLE | libvirt.VIR_DOMAIN_XML_SECURE | libvirt.VIR_DOMAIN_XML_INACTIVE))
+        path, _ = await self._disk(vmid)
+        uuid, nvram, live, saved = await self._call(details)
+        profile = f"/etc/apparmor.d/libvirt/libvirt-{uuid}"
+        if os.path.exists(profile):  # a VM started before an update does not know the rule for the sockets yet
+            await run("apparmor_parser", "-r", profile, check=False)
+
+        def work():
+            here = libvirt.open("qemu:///system")
+            try:
+                there = libvirt.open(f"qemu+unix:///system?socket={sockets}/libvirt")
+                try:
+                    here.lookupByName(str(vmid)).migrate3(there, {
+                        libvirt.VIR_MIGRATE_PARAM_URI: f"unix://{sockets}/ram",
+                        libvirt.VIR_MIGRATE_PARAM_DISKS_URI: f"unix://{sockets}/disk",
+                        libvirt.VIR_MIGRATE_PARAM_DEST_NAME: str(number),
+                        libvirt.VIR_MIGRATE_PARAM_DEST_XML: moved_xml(live, number, disk),
+                        libvirt.VIR_MIGRATE_PARAM_PERSIST_XML: moved_xml(saved, number, disk),
+                    }, libvirt.VIR_MIGRATE_LIVE | libvirt.VIR_MIGRATE_PERSIST_DEST | libvirt.VIR_MIGRATE_UNDEFINE_SOURCE
+                       | libvirt.VIR_MIGRATE_NON_SHARED_DISK | libvirt.VIR_MIGRATE_AUTO_CONVERGE)
+                finally:
+                    there.close()
+            finally:
+                here.close()
+
+        def progress():
+            stats = self._domain(vmid).jobStats()
+            if stats.get("data_total"):
+                task.progress = min(99, round(100 * stats.get("data_processed", 0) / stats["data_total"]))
+
+        job = asyncio.ensure_future(self._call(work))
+        try:
+            while not (await asyncio.wait([job], timeout=1))[0]:
+                try:
+                    await self._call(progress)
+                except ApiError:
+                    pass  # it has just left
+            await job
+        finally:
+            task.progress = None
+        for item in (path, nvram):  # it now runs on the other server, from its own copies
+            if item and os.path.basename(item) in (f"{int(vmid)}.qcow2", f"{int(vmid)}_VARS.fd") and os.path.exists(item):
+                os.unlink(item)
+        shutil.rmtree(f"{TPM}/{uuid}", ignore_errors=True)
+
     def _sync_live_copy(self, vmid, target, task):
         dom = self._domain(vmid)
         disks = ET.fromstring(dom.XMLDesc()).findall("devices/disk")
@@ -549,8 +657,9 @@ class VMs:
         flags = libvirt.VIR_DOMAIN_UNDEFINE_KEEP_NVRAM | libvirt.VIR_DOMAIN_UNDEFINE_KEEP_TPM
         await self._call(lambda: self._domain(vmid).undefineFlags(flags))
 
-    async def import_(self, folder, vmid, storage, same):
-        """Create a VM from an export. With same, it keeps its identity; otherwise it becomes a copy."""
+    async def import_(self, folder, vmid, storage, same, moved=False):
+        """Create a VM from an export. With same, it keeps its identity; otherwise it becomes a copy.
+        With moved, the folder came from another server, and its disk is taken as it is, with its snapshots."""
         with open(f"{folder}/domain.xml", encoding="utf-8") as handle:
             root = ET.fromstring(handle.read())
         images = self.storages.folder(storage, "images")
@@ -582,7 +691,10 @@ class VMs:
                 shutil.copy(f"{folder}/nvram.fd", nvram.text)
         made = [path]
         try:
-            await run("qemu-img", "convert", "-O", "qcow2", f"{folder}/disk.qcow2", path, timeout=24 * 3600)
+            if moved:
+                os.rename(f"{folder}/disk.qcow2", path)
+            else:
+                await run("qemu-img", "convert", "-O", "qcow2", f"{folder}/disk.qcow2", path, timeout=24 * 3600)
             if os.path.exists(f"{folder}/seed.iso"):
                 made.append(f"{images}/{vmid}-seed.iso")
                 shutil.copy(f"{folder}/seed.iso", made[-1])

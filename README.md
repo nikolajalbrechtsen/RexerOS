@@ -6,15 +6,17 @@ A server operating system for running virtual machines, Linux containers and Doc
 dashboard. It is built on Debian 13 with KVM/QEMU, LXC and Docker; the installer, API, dashboard and
 app store are its own.
 
-**Version 0.3 is an early test release.** Use a spare machine or a VM without important data.
+**Version 0.4 is an early test release.** Use a spare machine or a VM without important data.
 
-## What works in 0.3
+## What works in 0.4
 
 - Bootable installer for BIOS and UEFI (Secure Boot must be off)
 - Virtual machines: create, start, stop, edit, delete, console in the browser, live usage
 - Windows VMs get UEFI, a TPM 2.0 and devices that Windows supports without extra drivers
 - Unprivileged LXC containers with a browser terminal
-- App store: 25 ready-made Docker apps, plus your own Compose files, in a separate VM
+- App store: 25 ready-made Docker apps, plus your own Compose files. It needs no setup, and each app gets a
+  Debian container and an address of its own
+- Clusters: manage several servers from one dashboard, and move guests between them, also while a VM runs
 - Snapshots of VMs and containers, and backups of running guests, by hand or on a schedule
 - ZFS pools on extra disks: single, mirror, RAID-Z1 and RAID-Z2
 - Firewall for the server and for each guest
@@ -27,9 +29,9 @@ app store are its own.
 
 | Version | Planned |
 |---|---|
-| 0.4+ | Clusters, live migration, high availability, Ceph |
+| 0.5+ | High availability (needs three servers), Ceph |
 
-Good to know in 0.3:
+Good to know in 0.4:
 
 - ZFS is for extra disks. The installer still puts the system on one ext4 disk.
 - Containers stay on the system disk and have no disk size limit. Their backups can go to a ZFS pool.
@@ -42,6 +44,7 @@ Good to know in 0.3:
 - [Install RexerOS on a computer](docs/hardware.md)
 - [Test RexerOS inside Proxmox](docs/proxmox.md)
 - [Update an installed server](docs/updates.md)
+- [Manage several servers and move guests](docs/cluster.md)
 - [Give a graphics card to a VM](docs/passthrough.md)
 - [Build the ISO and run the tests](docs/building.md)
 

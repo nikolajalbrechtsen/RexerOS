@@ -3,12 +3,12 @@
 RexerOS runs in a Proxmox VM. Its own VMs then run one level deeper, so Proxmox must pass
 virtualization through ("nested virtualization").
 
-You need about 8 GB of free memory and 80 GB of storage. 4 GB works if you skip the app store.
+You need about 8 GB of free memory and 80 GB of storage. 4 GB is enough for a first look.
 
 ## 1. Upload the ISO
 
 In Proxmox, open your node, then **local > ISO Images > Upload**, and choose
-`rexeros-0.3.1-amd64.iso`. You can paste the checksum from the `.sha256` file (SHA-256).
+`rexeros-0.4.0-amd64.iso`. You can paste the checksum from the `.sha256` file (SHA-256).
 
 ## 2. Create the VM
 
@@ -44,7 +44,7 @@ the dashboard's address, such as `https://192.168.1.60:8006`. Sign in as `root`.
 
 1. **Containers > Create container**, choose alpine, then open its console.
 2. **Storage > Download from address**, paste the address of a small Linux ISO, then create a VM from it.
-3. **App store > Set up**, wait for it to finish, then install Uptime Kuma.
+3. **App store**: choose **Install** at Uptime Kuma, then open its address under *Installed*.
 4. **ZFS**: in Proxmox, add two extra 20 GB disks to the RexerOS VM. In RexerOS, choose
    **Storage > Create ZFS pool**.
 5. **Backups > New schedule**, then **Run now**. Open a guest to take a snapshot or set its firewall.

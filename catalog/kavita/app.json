@@ -11,6 +11,6 @@
       "default": 5001
     }
   ],
-  "note": "Put books in /opt/apps/kavita/books on the apps VM.",
+  "note": "Put books in /opt/apps/kavita/books in the app's container.",
   "port_setting": "WEB_PORT"
 }

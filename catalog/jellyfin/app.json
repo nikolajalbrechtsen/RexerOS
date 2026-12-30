@@ -11,6 +11,6 @@
       "default": 8096
     }
   ],
-  "note": "Put media files in /opt/apps/jellyfin/media on the apps VM.",
+  "note": "Put media files in /opt/apps/jellyfin/media in the app's container.",
   "port_setting": "WEB_PORT"
 }

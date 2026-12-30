@@ -38,6 +38,7 @@ main() {
     done
     sed -i 's/^PRETTY_NAME=.*/PRETTY_NAME="RexerOS @VERSION@ (Debian 13)"/' /usr/lib/os-release
     systemctl daemon-reload
+    sysctl -q -p /etc/sysctl.d/90-rexeros.conf
     systemctl enable -q rexeros-firewall.service
     # ZFS was installed before its module was built, so its first start failed.
     if modprobe zfs 2>/dev/null; then systemctl restart zfs-load-module.service && systemctl start zfs.target; fi
