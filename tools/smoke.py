@@ -469,17 +469,16 @@ async def test_catalog(c):
         try:
             await c.task((await c.call("POST", f"/apps/{name}/deploy", {}))["task"], 900)
             url = next(a for a in (await c.call("GET", "/apps"))["installed"] if a["id"] == name)["url"]
-            code = None
+            code = 0
             for _ in range(120):
-                try:
-                    async with c.http.get(url, timeout=aiohttp.ClientTimeout(total=10)) as reply:
-                        code = reply.status
-                        if code < 400:
-                            break
-                except (aiohttp.ClientError, asyncio.TimeoutError):
-                    pass
+                # curl copes with closed connections and redirects the way browsers do
+                proc = await asyncio.create_subprocess_exec("curl", "-skL", "-m", "10", "-o", "/dev/null", "-w", "%{http_code}",
+                                                            url, stdout=asyncio.subprocess.PIPE)
+                code = int((await proc.communicate())[0] or 0)
+                if 200 <= code < 400:
+                    break
                 await asyncio.sleep(2)
-            assert code and code < 400, f"{url} answered {code}"
+            assert 200 <= code < 400, f"{url} answered {code}"
             ok(f"{name} answered {code} after {time.monotonic() - begun:.0f}s")
         except AssertionError as err:
             bad.append(f"{name}: {err}")
