@@ -106,6 +106,9 @@ class Backups:
     async def _create(self, task, guest, storage, job):
         folder = self.storages.folder(storage, "backups")
         now = datetime.datetime.now()
+        while os.path.exists(f"{folder}/{guest['id']}-{now:%Y%m%dT%H%M%S}"):  # one per second, also when clocks go back
+            await asyncio.sleep(1)
+            now += datetime.timedelta(seconds=1)
         name = f"{guest['id']}-{now:%Y%m%dT%H%M%S}"
         part = f"{folder}/.{name}.part"
         if guest["kind"] == "vm":
