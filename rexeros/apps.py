@@ -137,8 +137,13 @@ class Apps:
         if self._base.locked():
             task.say("Waiting until the app store has prepared its Debian system")
         async with self._base:
-            if not os.path.exists(BASE):
-                await self._make_base(task)
+            if os.path.exists(BASE):
+                code, _ = await run("zstd", "-tq", BASE, check=False, timeout=600)
+                if code == 0:
+                    return
+                task.say("The prepared Debian system is damaged, so a new one is made")
+                os.unlink(BASE)
+            await self._make_base(task)
 
     async def _make_base(self, task):
         """Debian with Docker, packed into one file."""

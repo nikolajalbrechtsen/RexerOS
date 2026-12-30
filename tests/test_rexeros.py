@@ -283,6 +283,26 @@ def test_base_is_made_again_after_a_month(tmp_path, monkeypatch):
     assert not store.base_due(base.stat().st_mtime + 31 * 86400)
 
 
+async def test_damaged_base_is_made_again(tmp_path, monkeypatch):
+    """A power cut can leave half a file."""
+    base, made = tmp_path / "base", []
+    monkeypatch.setattr(apps, "BASE", str(base))
+    store = apps.Apps(None, None, str(ROOT / "catalog"))
+
+    async def make(_task):
+        made.append(1)
+        subprocess.run(["zstd", "-qf", "-o", base], input=b"x" * 100000, check=True)
+
+    monkeypatch.setattr(store, "_make_base", make)
+    task = util.Task("Install")
+    await store._ensure_base(task)
+    await store._ensure_base(task)
+    assert len(made) == 1  # a good one is used again
+    base.write_bytes(base.read_bytes()[:-5])
+    await store._ensure_base(task)
+    assert len(made) == 2 and "damaged" in " ".join(task.log)
+
+
 async def test_custom_app_rules(client):
     head = await sign_in(client)
     good = "services: {web: {image: nginx}}"
