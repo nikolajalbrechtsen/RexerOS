@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import pty
+import re
 import shutil
 import signal
 import ssl
@@ -1070,7 +1071,15 @@ async def host_shell(request):
 # --- startup -------------------------------------------------------------
 @routes.get("/")
 async def index(_request):
-    return web.FileResponse(f"{LIB}/web/index.html")
+    """The page asks for its files at an address that changes with them, so that no cache can bring back old ones."""
+    with open(f"{LIB}/web/index.html", encoding="utf-8") as handle:
+        page = handle.read()
+
+    def stamped(match):
+        info = os.stat(f"{LIB}/web/{match[1]}")
+        return f'"/static/{match[1]}?v={info.st_mtime_ns ^ info.st_size:x}"'
+
+    return web.Response(text=re.sub(r'"/static/([a-z.]+)"', stamped, page), content_type="text/html")
 
 
 async def sampler(app):

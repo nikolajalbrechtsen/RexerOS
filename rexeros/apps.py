@@ -5,14 +5,18 @@ app. What the server knows about an app is kept beside its container, in app.jso
 backups and moves to another server take the whole app along.
 """
 import asyncio
+import io
 import json
 import os
 import re
 import secrets
 import shlex
 import shutil
+import tarfile
+import tempfile
 import time
 
+from . import demo
 from .containers import LXC, build_config, make_from_image, new_mac
 from .oldapps import PULL, OldApps
 from .util import ApiError, DATA_DIR, check_int, clean_text, pipe, run, save_json
@@ -91,6 +95,25 @@ def make_env(app, body, old=None):
     return env
 
 
+def demo_files():
+    """The demo site and its web server's settings, as an archive to unpack beside the compose file."""
+    data = io.BytesIO()
+
+    def plain(item):
+        item.uid = item.gid = 0
+        item.uname = item.gname = "root"
+        item.mode = 0o755 if item.isdir() else 0o644
+        return item
+
+    with tempfile.TemporaryDirectory() as work, tarfile.open(fileobj=data, mode="w") as out:
+        demo.build(f"{work}/site")
+        os.mkdir(f"{work}/nginx")
+        shutil.copyfile(demo.PARTS / "nginx.conf", f"{work}/nginx/default.conf")
+        for name in ("site", "nginx"):
+            out.add(f"{work}/{name}", name, filter=plain)
+    return data.getvalue()
+
+
 def env_text(env):
     return "".join(f"{key}={value}\n" for key, value in env.items())
 
@@ -137,8 +160,13 @@ class Apps:
         if self._base.locked():
             task.say("Waiting until the app store has prepared its Debian system")
         async with self._base:
-            if not os.path.exists(BASE):
-                await self._make_base(task)
+            if os.path.exists(BASE):
+                code, _ = await run("zstd", "-tq", BASE, check=False, timeout=600)
+                if code == 0:
+                    return
+                task.say("The prepared Debian system is damaged, so a new one is made")
+                os.unlink(BASE)
+            await self._make_base(task)
 
     async def _make_base(self, task):
         """Debian with Docker, packed into one file."""
@@ -294,6 +322,8 @@ class Apps:
         await self.inside(number, f"mkdir -p {folder} && chmod 700 {folder}")
         await self.inside(number, f"cat > {folder}/compose.yaml", stdin=app["compose"])
         await self.inside(number, f"umask 077; cat > {folder}/.env", stdin=env_text(env))
+        if app.get("built"):
+            await self._send_demo(number)
         if app.get("tls"):  # some apps only work over HTTPS, so give them a certificate of their own
             await self.inside(number, f"cd {folder} && mkdir -p tls && [ -s tls/key.pem ] || openssl req -x509 -newkey "
                                       f"rsa:2048 -nodes -days 3650 -subj /CN={app['id']} -keyout {folder}/tls/key.pem "
@@ -304,9 +334,15 @@ class Apps:
         self._states.pop(number, None)
         task.say(f"{app['name']} is running")
 
+    async def _send_demo(self, number):
+        files = await asyncio.to_thread(demo_files)
+        # The folders stay the same ones, because the running web server holds on to them.
+        await self.inside(number, "cd /opt/apps/rexeros-demo && mkdir -p site nginx && find site nginx -mindepth 1 -delete && tar -xf -",
+                          stdin=files)
+
     # --- looking after an installed app -----------------------------------
     async def action(self, task, number, action):
-        self.meta(number)
+        meta = self.meta(number)
         number = int(number)
         guest = next(g for g in await self.containers.list() if g["id"] == number)
         if action not in ("start", "stop", "restart", "update"):
@@ -326,6 +362,9 @@ class Apps:
                                       "apt-get clean", timeout=1800)
             await self._online(number)
             task.say("Updating the app")
+            if self.catalog.get(meta["app"], {}).get("built") and not meta.get("custom"):
+                await self._send_demo(number)
+                go += "docker-compose restart && "
             out = await self.inside(number, f"systemctl start rexeros-app.service; {go} {{ {PULL}; }} && docker-compose up -d --remove-orphans && "
                                             "docker image prune -f", timeout=3600)
         else:

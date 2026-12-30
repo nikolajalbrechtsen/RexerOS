@@ -314,6 +314,7 @@ class Containers:
     async def pack(self, folder, target):
         try:
             await run(*self.pack_command(folder, target + ".part"), timeout=24 * 3600)
+            await run("sync", target + ".part", timeout=600)  # or a power cut leaves a file that looks whole
             os.replace(target + ".part", target)
         finally:
             if os.path.exists(target + ".part"):

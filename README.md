@@ -18,7 +18,7 @@ RexerOS 0.4.4, about 800 MB. [What is new](https://github.com/nikolajalbrechtsen
 - Virtual machines: create, start, stop, edit, delete, console in the browser, live usage
 - Windows VMs get UEFI, a TPM 2.0 and devices that Windows supports without extra drivers
 - Unprivileged LXC containers with a browser terminal
-- App store: 25 ready-made Docker apps, plus your own Compose files. It needs no setup, and each app gets a
+- App store: 26 ready-made Docker apps, plus your own Compose files. It needs no setup, and each app gets a
   Debian container and an address of its own
 - Clusters: manage several servers from one dashboard, and move guests between them, also while a VM runs
 - Snapshots of VMs and containers, and backups of running guests, by hand or on a schedule
@@ -27,7 +27,7 @@ RexerOS 0.4.4, about 800 MB. [What is new](https://github.com/nikolajalbrechtsen
 - Users with a viewer, operator or admin role, and two-factor sign-in
 - Updates of RexerOS and the system packages from the dashboard, signed and with a way back
 - PCI and GPU passthrough to VMs
-- ISO uploads and downloads, storage overview, network overview, server shell
+- ISO uploads and downloads, storage overview, network overview, a root terminal
 
 ## Not there yet
 
@@ -50,6 +50,7 @@ Good to know in 0.4:
 - [Update an installed server](docs/updates.md)
 - [Manage several servers and move guests](docs/cluster.md)
 - [Give a graphics card to a VM](docs/passthrough.md)
+- [Show friends a demo](docs/demo.md)
 - [Build the ISO and run the tests](docs/building.md)
 
 After installing, open `https://<address>:8006` and sign in as `root`. The browser warns about the

@@ -1,0 +1,10 @@
+services:
+  rexeros-demo:
+    image: nginx:stable-alpine
+    restart: unless-stopped
+    ports: ["${WEB_PORT}:80"]
+    read_only: true
+    tmpfs: [/var/cache/nginx, /run, /tmp]
+    volumes:
+      - ./site:/usr/share/nginx/html:ro
+      - ./nginx:/etc/nginx/conf.d:ro

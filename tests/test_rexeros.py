@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -15,7 +16,7 @@ from aiohttp import web
 ROOT = pathlib.Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
-from rexeros import apps, auth, backups, cluster, containers, firewall, oldapps, passthrough, server, storage, updates, util, vms  # noqa: E402
+from rexeros import apps, auth, backups, cluster, containers, demo, firewall, oldapps, passthrough, server, storage, updates, util, vms  # noqa: E402
 from rexeros.auth import Auth  # noqa: E402
 
 HEAD = {"X-RexerOS": "1"}
@@ -281,6 +282,26 @@ def test_base_is_made_again_after_a_month(tmp_path, monkeypatch):
     assert not store.base_due() and store.base_due(base.stat().st_mtime + 31 * 86400)
     store._again = base.stat().st_mtime + 40 * 86400  # it failed a moment ago
     assert not store.base_due(base.stat().st_mtime + 31 * 86400)
+
+
+async def test_damaged_base_is_made_again(tmp_path, monkeypatch):
+    """A power cut can leave half a file."""
+    base, made = tmp_path / "base", []
+    monkeypatch.setattr(apps, "BASE", str(base))
+    store = apps.Apps(None, None, str(ROOT / "catalog"))
+
+    async def make(_task):
+        made.append(1)
+        subprocess.run(["zstd", "-qf", "-o", base], input=b"x" * 100000, check=True)
+
+    monkeypatch.setattr(store, "_make_base", make)
+    task = util.Task("Install")
+    await store._ensure_base(task)
+    await store._ensure_base(task)
+    assert len(made) == 1  # a good one is used again
+    base.write_bytes(base.read_bytes()[:-5])
+    await store._ensure_base(task)
+    assert len(made) == 2 and "damaged" in " ".join(task.log)
 
 
 async def test_custom_app_rules(client):
@@ -880,3 +901,44 @@ async def test_images_are_unpacked_one_at_a_time(monkeypatch):
     monkeypatch.setattr(containers, "run", fake_run)
     await asyncio.gather(*(containers.make_from_image(n, "conf", "debian", "trixie") for n in ("app-base", 100, 101)))
     assert most == 1
+
+
+async def test_page_files_have_an_address_of_their_own_in_each_version(client, tmp_path, monkeypatch):
+    """Some caches keep old scripts no matter what the server says."""
+    (tmp_path / "web").mkdir()
+    for name in ("index.html", "app.js", "style.css", "logo.svg"):
+        (tmp_path / "web" / name).write_bytes((ROOT / "web" / name).read_bytes())
+    monkeypatch.setattr(server, "LIB", str(tmp_path))
+
+    async def script():
+        text = await (await client.get("/")).text()
+        assert not re.search(r'"/static/[^"?]*"', text)
+        return re.search(r'"(/static/app\.js\?v=[0-9a-f]+)"', text)[1]
+
+    first = await script()
+    assert first == await script()
+    (tmp_path / "web/app.js").write_text("// newer")
+    assert await script() != first
+
+
+async def test_the_version_stays_the_same(client):
+    """A page loads itself again when it changes."""
+    head = {**await sign_in(client), "Sec-Fetch-Site": "same-origin"}
+    seen = [(await (await client.get("/api/overview", headers=head)).json())["node"].get("version") for _ in range(3)]
+    assert len(set(seen)) == 1
+
+
+@pytest.mark.skipif(not os.path.isdir("/usr/share/nodejs/xterm"), reason="needs node-xterm")
+def test_demo_site_can_be_built(tmp_path):
+    """The build stops when the dashboard has changed in a way the demo does not know."""
+    demo.build(tmp_path)
+    page = (tmp_path / "index.html").read_text()
+    assert '"/' not in page, "a web host may serve the site from a folder"
+    assert "/* catalog */" not in (tmp_path / "static/server.js").read_text()
+
+
+def test_readme_offers_this_version():
+    """The download button in the README must be moved along with every release."""
+    version, readme = (ROOT / "VERSION").read_text().strip(), (ROOT / "README.md").read_text("utf-8")
+    assert f"/releases/download/v{version}/rexeros-{version}-amd64.iso\"" in readme
+    assert set(re.findall(r"\d+\.\d+\.\d+", readme)) == {version}

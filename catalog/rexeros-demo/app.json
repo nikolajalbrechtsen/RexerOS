@@ -1,0 +1,17 @@
+{
+  "name": "RexerOS demo",
+  "description": "This dashboard with a pretend server, to show friends",
+  "category": "Tools",
+  "icon": "device-desktop",
+  "built": true,
+  "settings": [
+    {
+      "key": "WEB_PORT",
+      "type": "port",
+      "label": "Web port",
+      "default": 8090
+    }
+  ],
+  "note": "It has no connection to this server, so it can be made public, for example with a Cloudflare Tunnel. Choose Update after each RexerOS update.",
+  "port_setting": "WEB_PORT"
+}

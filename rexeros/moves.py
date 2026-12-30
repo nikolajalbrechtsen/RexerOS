@@ -143,9 +143,12 @@ class Moves:
                 if snapshot:
                     os.makedirs(f"{SNAPSHOTS}/{number}", mode=0o700, exist_ok=True)
                     await run("mv", path, f"{SNAPSHOTS}/{number}/{check_name(snapshot)}.tar.zst", timeout=3600)
-                    return
-                await st.containers.import_(path, number, True)
-            move["ready"] = True
+                else:
+                    await st.containers.import_(path, number, True)
+            # The other server deletes its copy after this answer, so a power cut here must not lose the guest.
+            await run("sync", timeout=3600)
+            if not snapshot:
+                move["ready"] = True
         finally:
             move["active"] -= 1
             move["time"] = time.monotonic()
