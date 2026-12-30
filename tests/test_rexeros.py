@@ -935,3 +935,10 @@ def test_demo_site_can_be_built(tmp_path):
     page = (tmp_path / "index.html").read_text()
     assert '"/' not in page, "a web host may serve the site from a folder"
     assert "/* catalog */" not in (tmp_path / "static/server.js").read_text()
+
+
+def test_readme_offers_this_version():
+    """The download button in the README must be moved along with every release."""
+    version, readme = (ROOT / "VERSION").read_text().strip(), (ROOT / "README.md").read_text("utf-8")
+    assert f"/releases/download/v{version}/rexeros-{version}-amd64.iso\"" in readme
+    assert set(re.findall(r"\d+\.\d+\.\d+", readme)) == {version}
