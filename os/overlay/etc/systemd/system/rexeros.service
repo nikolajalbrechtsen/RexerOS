@@ -1,6 +1,6 @@
 [Unit]
 Description=RexerOS dashboard and API
-After=network-online.target libvirtd.service libvirtd.socket
+After=network-online.target libvirtd.service libvirtd.socket zfs-mount.service
 Wants=network-online.target libvirtd.socket
 ConditionKernelCommandLine=!boot=live
 

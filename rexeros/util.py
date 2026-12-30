@@ -1,7 +1,10 @@
 """Shared helpers: errors, input checks, subprocesses and background tasks."""
 import asyncio
 import collections
+import contextlib
 import itertools
+import json
+import os
 import re
 import time
 
@@ -132,3 +135,41 @@ class Tasks:
 
     def public(self):
         return [t.public() for t in self.items]
+
+
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle)
+    except FileNotFoundError:
+        return default
+
+
+def save_json(path, data):
+    """Replace a settings file in one step, readable by root only."""
+    fd = os.open(path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, indent=1)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(path + ".new", path)
+
+
+class Busy:
+    """Keeps two long jobs from working on the same guest."""
+
+    def __init__(self):
+        self.jobs = {}
+
+    def check(self, number):
+        if number in self.jobs:
+            raise ApiError(f"Wait until this is finished: {self.jobs[number]}.", 409)
+
+    @contextlib.contextmanager
+    def hold(self, number, what):
+        self.check(number)
+        self.jobs[number] = what
+        try:
+            yield
+        finally:
+            del self.jobs[number]

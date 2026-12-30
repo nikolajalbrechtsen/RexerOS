@@ -149,7 +149,7 @@ class Apps:
                 await run("qemu-img", "convert", "-O", "qcow2", base, disk, timeout=900)
                 await run("qemu-img", "resize", "-q", disk, f"{spec['disk']}G")
                 await self.vms.create(VMID, {
-                    "name": "docker-apps", "os": "linux", "role": "apps", "firmware": "bios",
+                    "storage": "local", "name": "docker-apps", "os": "linux", "role": "apps", "firmware": "bios",
                     "seed_path": seed, "autostart": True, "start": True, **spec}, disk_ready=True)
                 task.say("Starting the VM and installing Docker. This takes a few minutes.")
                 await self._wait_ready(task)
@@ -233,7 +233,7 @@ class Apps:
                     found[name] = json.load(handle)
         return found
 
-    async def overview(self):
+    async def overview(self, secrets_too=True):
         vm, installed = await self.vm(), self.installed()
         states = {}
         error = None
@@ -257,7 +257,8 @@ class Apps:
             url = None
             if vm and vm["ip"] and meta.get("port"):
                 url = f"{meta.get('scheme', 'http')}://{vm['ip']}:{meta['port']}{meta.get('path', '')}"
-            result.append({**meta, "id": name, "state": state, "url": url})
+            result.append({**meta, "id": name, "state": state, "url": url,
+                           "env": meta["env"] if secrets_too else {}})
         return {
             "vm": vm, "busy": self.busy, "error": error, "installed": result,
             "catalog": [{k: a.get(k) for k in ("id", "name", "description", "category", "icon",
