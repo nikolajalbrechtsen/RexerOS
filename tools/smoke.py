@@ -62,7 +62,7 @@ class Client:
 
     async def named(self, name):
         """The guest with this name; a new one takes a few seconds to be listed."""
-        for _ in range(15):
+        for _ in range(int(15 * PATIENCE)):
             for g in (await self.call("GET", "/overview"))["guests"]:
                 if g["name"] == name:
                     return g
