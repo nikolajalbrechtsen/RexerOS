@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -15,7 +16,7 @@ from aiohttp import web
 ROOT = pathlib.Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
-from rexeros import apps, auth, backups, cluster, containers, firewall, oldapps, passthrough, server, storage, updates, util, vms  # noqa: E402
+from rexeros import apps, auth, backups, cluster, containers, demo, firewall, oldapps, passthrough, server, storage, updates, util, vms  # noqa: E402
 from rexeros.auth import Auth  # noqa: E402
 
 HEAD = {"X-RexerOS": "1"}
@@ -925,3 +926,12 @@ async def test_the_version_stays_the_same(client):
     head = {**await sign_in(client), "Sec-Fetch-Site": "same-origin"}
     seen = [(await (await client.get("/api/overview", headers=head)).json())["node"].get("version") for _ in range(3)]
     assert len(set(seen)) == 1
+
+
+@pytest.mark.skipif(not os.path.isdir("/usr/share/nodejs/xterm"), reason="needs node-xterm")
+def test_demo_site_can_be_built(tmp_path):
+    """The build stops when the dashboard has changed in a way the demo does not know."""
+    demo.build(tmp_path)
+    page = (tmp_path / "index.html").read_text()
+    assert '"/' not in page, "a web host may serve the site from a folder"
+    assert "/* catalog */" not in (tmp_path / "static/server.js").read_text()
