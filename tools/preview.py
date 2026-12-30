@@ -13,7 +13,7 @@ from aiohttp import web
 
 ROOT = pathlib.Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
-from rexeros import apps, firewall, server, storage, util  # noqa: E402
+from rexeros import apps, firewall, passthrough, server, storage, updates, util  # noqa: E402
 from rexeros.auth import Auth  # noqa: E402
 
 GB = 1 << 30
@@ -22,12 +22,12 @@ GB = 1 << 30
 def guest(number, kind, name, status="running", **extra):
     return {"id": number, "kind": kind, "name": name, "status": status, "os": "linux", "role": "user", "cores": 2,
             "memory": 4 * GB, "autostart": True, "iso": None, "firmware": "bios", "bridge": "vmbr0",
-            "mac": f"52:54:00:00:00:{number % 256:02x}", "cpu": 7.0, "memory_used": int(1.4 * GB), "disk_size": 40 * GB,
+            "mac": f"52:54:00:00:00:{number % 256:02x}", "cpu": 7.0, "memory_used": int(1.4 * GB), "disk_size": 40 * GB, "pci": [],
             "disk_used": 9 * GB, "ip": f"192.168.1.{number % 250}" if status == "running" else None, **extra}
 
 
 VMS = [guest(100, "vm", "windows-11", os="windows", firmware="uefi", cores=4, memory=8 * GB, memory_used=5 * GB,
-             disk_size=100 * GB, disk_used=46 * GB, cpu=12.0),
+             disk_size=100 * GB, disk_used=46 * GB, cpu=12.0, pci=["0000:01:00.0", "0000:01:00.1"]),
        guest(101, "vm", "ubuntu-server"), guest(103, "vm", "debian-test", "stopped", cpu=0, memory_used=0),
        guest(900, "vm", "docker-apps", role="apps", cpu=31.0)]
 CTS = [guest(200, "container", "web-proxy", memory=GB // 2, memory_used=GB // 9, cores=1),
@@ -115,6 +115,28 @@ class PreviewBackups(server.Backups):
                                               (101, "vm", "ubuntu-server", 116400, 4 * GB))]
 
 
+class PreviewUpdates(updates.Updates):
+    async def running(self):
+        return False
+
+    async def _restart_needed(self):
+        return True
+
+
+class PreviewPassthrough(passthrough.Passthrough):
+    async def scan(self):
+        rows = (("0000:00:02.0", "030000", 1, "Sample onboard graphics", "VGA compatible controller", None, "i915"),
+                ("0000:01:00.0", "030000", 12, "Sample graphics card", "VGA compatible controller", None, "vfio-pci"),
+                ("0000:01:00.1", "040300", 12, "Sample graphics card audio", "Audio device", None, "vfio-pci"),
+                ("0000:02:00.0", "010802", 13, "Sample NVMe disk", "Non-Volatile memory controller", "A disk with data on it is connected to it.", "nvme"),
+                ("0000:03:00.0", "020000", 14, "Sample network card", "Ethernet controller", "The server's network uses it.", "igc"))
+        return {a: {"address": a, "class": c, "id": "1:1", "driver": drv, "group": grp, "used": used, "reserved": drv == "vfio-pci",
+                    "name": name, "type": kind} for a, c, grp, name, kind, used, drv in rows}
+
+    async def overview(self, vms):
+        return {**await super().overview(vms), "iommu": True, "missing": []}
+
+
 TEMP = tempfile.mkdtemp(prefix="rexeros-preview-")
 server.Backups = PreviewBackups
 vms, tasks = Guests(VMS), util.Tasks()
@@ -124,7 +146,10 @@ done.say("Container is ready")
 tasks.items.append(done)
 state = server.State(vms, Guests(CTS), PreviewSystem(), PreviewApps(vms, str(ROOT / "catalog")),
                      Auth(check=lambda _user, password: password == "preview", path=f"{TEMP}/users.json"), tasks,
-                     PreviewStorages(f"{TEMP}/storage.json"), PreviewFirewall(f"{TEMP}/firewall.json"), f"{TEMP}/jobs.json")
+                     PreviewStorages(f"{TEMP}/storage.json"), PreviewFirewall(f"{TEMP}/firewall.json"), f"{TEMP}/jobs.json",
+                     PreviewUpdates("0.2.0", f"{TEMP}/updates.json", f"{TEMP}/update", f"{TEMP}/token"), PreviewPassthrough(f"{TEMP}/vfio"))
+state.updates.data.update(checked=time.time() - 4000, packages=["libssl3", "openssl", "linux-image-amd64"],
+                          latest={"version": "0.3.0", "notes": "Updates from the dashboard\nPCI and GPU passthrough\n13 more apps", "size": 1, "url": ""})
 rule = {"protocol": "tcp", "ports": "443", "source": "", "note": "Website"}
 state.firewall.data["guests"]["101"] = {"enabled": True, "rules": [rule, {**rule, "ports": "22", "source": "192.168.1.0/24", "note": "SSH"}]}
 state.backups.jobs = [{"id": "a1", "guests": "all", "time": "02:00", "days": [0, 1, 2, 3, 4, 5, 6], "storage": "tank", "keep": 7,

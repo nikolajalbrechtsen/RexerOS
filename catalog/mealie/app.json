@@ -1,0 +1,16 @@
+{
+  "name": "Mealie",
+  "description": "Recipes and meal plans",
+  "category": "Home",
+  "icon": "chef-hat",
+  "settings": [
+    {
+      "key": "WEB_PORT",
+      "type": "port",
+      "label": "Web port",
+      "default": 9925
+    }
+  ],
+  "note": "First sign-in: changeme@example.com with password MyPassword. Change it at once.",
+  "port_setting": "WEB_PORT"
+}

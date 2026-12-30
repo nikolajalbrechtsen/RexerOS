@@ -1,0 +1,16 @@
+{
+  "name": "Kavita",
+  "description": "E-books, comics and manga",
+  "category": "Reading",
+  "icon": "book",
+  "settings": [
+    {
+      "key": "WEB_PORT",
+      "type": "port",
+      "label": "Web port",
+      "default": 5001
+    }
+  ],
+  "note": "Put books in /opt/apps/kavita/books on the apps VM.",
+  "port_setting": "WEB_PORT"
+}

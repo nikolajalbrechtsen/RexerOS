@@ -1,0 +1,7 @@
+services:
+  changedetection:
+    image: ghcr.io/dgtlmoon/changedetection.io:latest
+    restart: unless-stopped
+    ports: ["${WEB_PORT}:5000"]
+    volumes: ["data:/datastore"]
+volumes: {data: {}}

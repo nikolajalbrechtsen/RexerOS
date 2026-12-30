@@ -1,0 +1,16 @@
+{
+  "name": "Navidrome",
+  "description": "Music server",
+  "category": "Media",
+  "icon": "music",
+  "settings": [
+    {
+      "key": "WEB_PORT",
+      "type": "port",
+      "label": "Web port",
+      "default": 4533
+    }
+  ],
+  "note": "Put music in /opt/apps/navidrome/music on the apps VM.",
+  "port_setting": "WEB_PORT"
+}

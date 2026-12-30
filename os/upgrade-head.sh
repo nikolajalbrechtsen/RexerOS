@@ -1,4 +1,5 @@
 #!/bin/bash
+# version: @VERSION@
 # RexerOS upgrade to @VERSION@. Run as root on the server: bash <this file>
 # VMs and containers keep running.
 set -Eeuo pipefail
@@ -11,7 +12,10 @@ main() {
     sed '1,/^__ARCHIVE__$/d' "$file" | tar -xzf - -C "$work" --no-same-owner
     [ -f "$work/VERSION" ] || { echo "The file is damaged." >&2; exit 1; }
 
-    echo -e "Installing packages. Building ZFS takes a while, on a slow server up to 20 minutes.\nProgress: tail -f /var/log/rexeros-upgrade.log"
+    echo "Installing packages. Progress: tail -f /var/log/rexeros-upgrade.log"
+    [ -d "/lib/modules/$(uname -r)/updates/dkms" ] || echo "ZFS must be built, which takes up to 20 minutes on a slow server."
+    local old
+    old=$(cat /usr/lib/rexeros/VERSION)
     sed -i -E '/^deb /{/ contrib/! s/ main/ main contrib/}' /etc/apt/sources.list
     export DEBIAN_FRONTEND=noninteractive LC_ALL=C
     apt-get update -q >/var/log/rexeros-upgrade.log 2>&1
@@ -21,8 +25,10 @@ main() {
 
     echo "Installing RexerOS @VERSION@"
     chmod -R u=rwX,go=rX "$work/os/overlay"
-    chmod 755 "$work"/os/overlay/usr/local/sbin/*
+    chmod 755 "$work"/os/overlay/usr/local/sbin/* "$work"/os/overlay/etc/initramfs-tools/{hooks,scripts/init-top}/*
     cp -r --no-preserve=ownership "$work/os/overlay/." /
+    find /usr/lib/rexeros.previous -delete 2>/dev/null || true
+    cp -a /usr/lib/rexeros /usr/lib/rexeros.previous
     local part
     for part in rexeros web catalog; do
         find "/usr/lib/rexeros/$part" -mindepth 1 -delete
@@ -38,8 +44,19 @@ main() {
     rmdir "$work"
     echo "Done. The dashboard restarts now; sign in again."
     [ -d "/lib/modules/$(uname -r)/updates/dkms" ] || echo "Restart the server when it suits you, to use the new kernel and ZFS."
-    echo "Restart VMs and containers once, so that their firewall can be used."
-    systemctl --no-block restart rexeros
+    case $old in 0.1.*) echo "Restart VMs and containers once, so that their firewall can be used." ;; esac
+    # In a unit of its own, because the restart also ends the dashboard's shell.
+    systemd-run -q --collect --unit=rexeros-after-upgrade bash -c '
+        systemctl restart rexeros
+        for _ in $(seq 60); do
+            [ "$(curl -sko /dev/null -m 5 -w "%{http_code}" https://127.0.0.1:8006/api/overview)" = 401 ] && exit 0  # asks to sign in
+            sleep 1
+        done
+        find /usr/lib/rexeros -delete; mv /usr/lib/rexeros.previous /usr/lib/rexeros
+        systemctl restart rexeros
+        echo "The new dashboard did not start, so the previous version was put back." \
+            | tee -a /var/log/rexeros-upgrade.log >>/var/lib/rexeros/update/log
+        echo 1 >/var/lib/rexeros/update/result'
 }
 main "$0"
 exit

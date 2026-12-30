@@ -1,0 +1,8 @@
+services:
+  gotify:
+    image: gotify/server:latest
+    restart: unless-stopped
+    ports: ["${WEB_PORT}:80"]
+    environment: {GOTIFY_DEFAULTUSER_PASS: "${ADMIN_PASSWORD}"}
+    volumes: ["data:/app/data"]
+volumes: {data: {}}

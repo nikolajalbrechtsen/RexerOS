@@ -104,6 +104,26 @@ def build_xml(vmid, spec, kvm=True):
     return ET.tostring(dom, encoding="unicode")
 
 
+def pci_devices(root):
+    """Addresses of the PCI devices given to a VM."""
+    parts = [n.attrib for n in root.findall("devices/hostdev[@type='pci']/source/address")]
+    return ["{:04x}:{:02x}:{:02x}.{:x}".format(*(int(p[k], 16) for k in ("domain", "bus", "slot", "function")))
+            for p in parts]
+
+
+def set_pci_devices(root, addresses):
+    dev = root.find("devices")
+    for node in dev.findall("hostdev[@type='pci']"):
+        dev.remove(node)
+    for address in addresses:
+        domain, bus, rest = address.split(":")
+        slot, function = rest.split(".")
+        # vfio-pci already holds the device, so libvirt does not manage its driver.
+        node = ET.SubElement(dev, "hostdev", mode="subsystem", type="pci", managed="no")
+        ET.SubElement(ET.SubElement(node, "source"), "address", domain=f"0x{domain}", bus=f"0x{bus}", slot=f"0x{slot}",
+                      function=f"0x{function}")
+
+
 def parse_create(body):
     """Check a request for a new VM."""
     iso = body.get("iso") or None
@@ -178,6 +198,7 @@ class VMs:
             "mac": root.find("devices/interface/mac").get("address"),
             "iface": root.find("devices/interface/target").get("dev")
                      if status != "stopped" and root.find("devices/interface/target") is not None else None,
+            "pci": pci_devices(root),
             "disk_path": disk.get("file") if disk is not None else None,
             "cpu": 0.0, "memory_used": 0, "disk_size": 0, "disk_used": 0, "ip": None, "uptime": 0,
         }
@@ -297,6 +318,8 @@ class VMs:
             if iso and not os.path.isfile(f"{ISOS}/{check_iso(iso)}"):
                 raise ApiError("That installation image is not on the server.")
             change["iso"] = iso
+        if "pci" in body:
+            change["pci"] = body["pci"]  # checked by Passthrough.for_vm
         await self._call(self._sync_update, vmid, change)
 
     def _sync_update(self, vmid, change):
@@ -307,6 +330,10 @@ class VMs:
         if active and (change.get("cores", cores_now) != cores_now
                        or change.get("memory", mem_now) != mem_now):
             raise ApiError("Shut the VM down before changing CPU or memory.")
+        if "pci" in change:
+            if active:
+                raise ApiError("Shut the VM down before changing its devices.")
+            set_pci_devices(root, change["pci"])
         if "cores" in change:
             root.find("vcpu").text = str(change["cores"])
         if "memory" in change:
@@ -542,6 +569,7 @@ class VMs:
             ET.SubElement(net, "target")
         net.find("target").set("dev", f"vm{vmid}")
         if not same:
+            set_pci_devices(root, [])  # a device belongs to one VM
             uuid = root.find("uuid")
             if uuid is not None:
                 root.remove(uuid)

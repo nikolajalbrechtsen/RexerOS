@@ -1,0 +1,7 @@
+services:
+  memos:
+    image: neosmemo/memos:stable
+    restart: unless-stopped
+    ports: ["${WEB_PORT}:5230"]
+    volumes: ["data:/var/opt/memos"]
+volumes: {data: {}}

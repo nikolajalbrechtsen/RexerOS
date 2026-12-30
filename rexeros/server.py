@@ -20,7 +20,9 @@ from .auth import Auth, COOKIE, LIFETIME, NeedCode, ROLES
 from .backups import Backups
 from .containers import Containers
 from .firewall import Firewall
+from .passthrough import Passthrough
 from .storage import Storages
+from .updates import Updates
 from .system import System
 from .util import ApiError, Busy, CONF_DIR, DATA_DIR, Tasks, check_iso, check_name, run
 from .vms import IMAGES, ISOS, VMs, parse_create
@@ -56,8 +58,10 @@ def needed_role(method, path):
 
 
 class State:
-    def __init__(self, vms, containers, system, apps, auth, tasks, storages=None, firewall=None, backups_file=None):
+    def __init__(self, vms, containers, system, apps, auth, tasks, storages=None, firewall=None, backups_file=None,
+                 updates=None, passthrough=None):
         self.reserved = set()
+        self.updates, self.passthrough = updates, passthrough
         self.busy = Busy()
         self.consoles = set()
         self.storages, self.firewall = storages, firewall
@@ -269,6 +273,79 @@ async def power(request):
     return done()
 
 
+# --- updates and devices ----------------------------------------------------
+@routes.get("/api/system")
+async def system_state(request):
+    st = state(request)
+    admin = st.auth.role(request["user"]) == "admin"
+    updates, devices = await asyncio.gather(st.updates.status(admin), st.passthrough.overview(st.guests))
+    return web.json_response({"updates": updates, "passthrough": devices})
+
+
+def nothing_running(st):
+    """An update restarts this service, which would break off long jobs."""
+    jobs = [t.title for t in st.tasks.items if t.state == "running"] + list(st.busy.jobs.values())
+    if jobs:
+        raise ApiError(f"Wait until this is finished: {jobs[0]}.", 409)
+
+
+@routes.post("/api/updates/check")
+async def updates_check(request):
+    await state(request).updates.check()
+    return done()
+
+
+@routes.put("/api/updates/settings")
+async def updates_settings(request):
+    body, updates = await body_of(request), state(request).updates
+    if "token" in body:
+        updates.set_token(body["token"])
+    if "auto" in body:
+        updates.set_auto(body["auto"])
+    return done()
+
+
+@routes.put("/api/updates/file")
+async def updates_file(request):
+    return done(version=await state(request).updates.receive(request.content.iter_chunked(1 << 20)))
+
+
+@routes.post("/api/updates/install")
+async def updates_install(request):
+    st, what = state(request), (await body_of(request)).get("what")
+    nothing_running(st)
+    if what == "packages":
+        await st.updates.install_packages()
+    elif what == "file":
+        await st.updates.install()
+    elif what == "latest":
+        await st.updates.download()
+        nothing_running(st)
+        await st.updates.install()
+    else:
+        raise ApiError("Unknown update.")
+    return done()
+
+
+@routes.post("/api/passthrough/iommu")
+async def iommu_on(request):
+    st = state(request)
+    return done(task=st.tasks.start("Turn on the IOMMU", st.passthrough.enable_iommu).id)
+
+
+@routes.put("/api/passthrough/{address}")
+async def device_reserve(request):
+    st, reserve = state(request), bool((await body_of(request)).get("reserve"))
+
+    async def job(task):
+        with st.busy.hold("devices", "preparing devices"):
+            await st.passthrough.change(task, request.match_info["address"], reserve, await st.vms.list())
+
+    st.busy.check("devices")
+    title = "Reserve a device for VMs" if reserve else "Give a device back to the server"
+    return done(task=st.tasks.start(title, job).id)
+
+
 # --- guests --------------------------------------------------------------
 @routes.post("/api/vms")
 async def vm_create(request):
@@ -326,7 +403,13 @@ async def guest_action(request):
 async def guest_update(request):
     api, number = guest_api(request)
     state(request).busy.check(number)
-    await api.update(number, await body_of(request))
+    body = await body_of(request)
+    if "pci" in body:
+        if request.match_info["kind"] != "vms":
+            raise ApiError("Only VMs can be given devices.")
+        st = state(request)
+        body["pci"] = await st.passthrough.for_vm(number, body["pci"], await st.vms.list())
+    await api.update(number, body)
     await state(request).settle()
     return done()
 
@@ -755,6 +838,7 @@ async def sampler(app):
             log.exception("Could not refresh the guest list")
 
     async def loop():
+        looking = None
         while True:
             await asyncio.sleep(3)
             await refresh()
@@ -763,6 +847,8 @@ async def sampler(app):
                 st.backups.tick()
             except Exception:
                 log.exception("Could not check the backup schedules")
+            if looking is None or looking.done():
+                looking = asyncio.ensure_future(st.updates.tick())
 
     st = app[STATE]
     try:
@@ -819,7 +905,7 @@ def main():
     storages = Storages()
     vms = VMs(storages)
     st = State(vms, Containers(), System(version), Apps(vms, f"{LIB}/catalog"), Auth(), Tasks(),
-               storages, Firewall(), f"{DATA_DIR}/backup-jobs.json")
+               storages, Firewall(), f"{DATA_DIR}/backup-jobs.json", Updates(version), Passthrough())
     web.run_app(make_app(st), port=8006, ssl_context=context, access_log=None, print=None,
                 shutdown_timeout=3)
 

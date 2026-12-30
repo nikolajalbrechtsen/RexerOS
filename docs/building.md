@@ -13,11 +13,21 @@ apt install mmdebstrap squashfs-tools xorriso grub-pc-bin grub-efi-amd64-bin gru
 | Unit tests | `python3 -m pytest` |
 | Check that catalog images exist | `python3 tools/check-catalog.py` |
 | Build the ISO into `build/` | `os/build-iso.sh` (`--fast` for test builds) |
-| Build the upgrade file into `build/` | `os/build-upgrade.sh` |
+| Build the update file into `build/` | `REXEROS_KEY=<private key> os/build-upgrade.sh` |
 | Install and boot it in QEMU | `tools/test-iso.sh install && tools/test-iso.sh start` (add `uefi` for UEFI) |
 | Test the running server | `REXEROS_PASSWORD=... tools/smoke.py https://127.0.0.1:8006 vm container apps v2` (`v2` needs two empty disks, as in the QEMU test; set `PATIENCE=4` on a slow server) |
 
 `test-iso.sh` keeps its random root password in `/var/cache/rexeros-test/bios/password`.
+
+The `devices` part of `smoke.py` tests passthrough with the spare card in the QEMU machine, and restarts the
+server.
+
+## The signing key
+
+The dashboard installs an update file only if it is signed with a key listed in `rexeros/update-signers`. The
+private key is not in this repository. Keep a backup of it: without it, installed servers accept
+no new update files. To start your own line of updates, make a key with `ssh-keygen -t ed25519` and put its
+public half in that file.
 
 ## Unattended installs
 

@@ -1,0 +1,11 @@
+#!/bin/sh
+# Hold reserved PCI devices for VMs before udev loads the drivers of the server itself.
+[ "$1" = prereqs ] && exit 0
+[ -s /etc/rexeros/passthrough.conf ] || exit 0
+while read -r address vendor device; do
+    base=/sys/bus/pci/devices/$address
+    # Another model at this address means the hardware changed: leave it alone.
+    [ "$(cat "$base/vendor" 2>/dev/null)" = "0x$vendor" ] && [ "$(cat "$base/device")" = "0x$device" ] || continue
+    echo vfio-pci >"$base/driver_override"
+done </etc/rexeros/passthrough.conf
+modprobe vfio-pci
