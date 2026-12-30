@@ -49,6 +49,7 @@ function lookAt(node, hash) {
   if (hash) history.replaceState(null, "", hash);
   if (node !== S.node) {
     closeConsole?.();
+    closeShell();
     S.node = node;
     document.getElementById("where")?.removeAttribute("data-sign");
     drawn = ""; // draw everything again, also the chooser
@@ -220,27 +221,64 @@ function vmConsole(g) {
     return () => rfb.disconnect();
   });
 }
+// A text terminal in this element. Returns how to end it.
+function connect(screen, path, say, ended) {
+  const term = new Terminal({ cursorBlink: true, fontSize: 14, fontFamily: "ui-monospace, Consolas, monospace",
+    theme: { background: "#000000", foreground: "#e6f2ea", cursor: "#3ddc84", green: "#3ddc84" } });
+  term.open(screen);
+  // Leave these keys to the browser: Ctrl+C copies when text is selected, and Ctrl+V pastes.
+  term.attachCustomKeyEventHandler((e) => !(e.ctrlKey && !e.altKey && !e.shiftKey && (e.code === "KeyV" || (e.code === "KeyC" && term.hasSelection()))));
+  const ws = new WebSocket(wsURL(path));
+  ws.binaryType = "arraybuffer";
+  const fitter = new FitAddon.FitAddon();
+  term.loadAddon(fitter);
+  const fit = () => {
+    if (!screen.offsetWidth) return; // not on the page now
+    fitter.fit();
+    if (ws.readyState === 1) ws.send(JSON.stringify({ rows: term.rows, cols: term.cols }));
+  };
+  const encoder = new TextEncoder();
+  let opened = false;
+  ws.onopen = () => { opened = true; say("Connected"); fit(); term.focus(); };
+  ws.onmessage = (event) => term.write(new Uint8Array(event.data));
+  ws.onclose = () => { say(opened ? "Session ended" : "Could not connect"); ended?.(); };
+  term.onData((data) => { if (ws.readyState === 1) ws.send(encoder.encode(data)); });
+  const sizes = new ResizeObserver(fit);
+  sizes.observe(screen);
+  return { focus: () => term.focus(), stop: () => { ws.onclose = null; sizes.disconnect(); ws.close(); term.dispose(); } };
+}
 function textConsole(title, path) {
-  openConsole(title, async (screen, note) => {
-    const term = new Terminal({ cursorBlink: true, fontSize: 14, fontFamily: "ui-monospace, Consolas, monospace",
-      theme: { background: "#000000", foreground: "#e6f2ea", cursor: "#3ddc84", green: "#3ddc84" } });
-    term.open(screen);
-    const ws = new WebSocket(wsURL(path));
-    ws.binaryType = "arraybuffer";
-    const fitter = new FitAddon.FitAddon();
-    term.loadAddon(fitter);
-    const fit = () => {
-      fitter.fit();
-      if (ws.readyState === 1) ws.send(JSON.stringify({ rows: term.rows, cols: term.cols }));
-    };
-    const encoder = new TextEncoder();
-    ws.onopen = () => { note.textContent = "Connected"; fit(); term.focus(); };
-    ws.onmessage = (event) => term.write(new Uint8Array(event.data));
-    ws.onclose = () => { note.textContent = "Session ended"; };
-    term.onData((data) => { if (ws.readyState === 1) ws.send(encoder.encode(data)); });
-    addEventListener("resize", fit);
-    return () => { removeEventListener("resize", fit); ws.close(); term.dispose(); };
-  });
+  openConsole(title, async (screen, note) => connect(screen, path, (text) => { note.textContent = text; }).stop);
+}
+
+// The Terminal page. Its session stays open while other pages are shown.
+let shell = null;
+function closeShell() { shell?.stop(); shell = null; }
+function openShell() {
+  closeShell();
+  const screen = h("div", { class: "screen" }), note = h("span", { class: "dim grow", role: "status" }, "Connecting");
+  const again = button("New session", "refresh", () => { openShell(); showShell(); });
+  shell = { view: h("div", { class: "term" }, h("div", { class: "row" }, note, again), screen), stop: () => {} };
+  const mine = shell;
+  // The terminal measures its letters, so it must be on the page before it starts.
+  mine.start = () => {
+    mine.start = null;
+    const live = connect(screen, "shell", (text) => { note.textContent = text; });
+    mine.stop = live.stop;
+    mine.focus = live.focus;
+  };
+}
+function showShell() {
+  const place = document.getElementById("terminal");
+  if (!place) return;
+  if (!shell) openShell();
+  if (shell.view.parentNode !== place) place.replaceChildren(shell.view);
+  if (shell.start) shell.start(); else shell.focus?.();
+}
+function terminalPage() {
+  const name = S.data.node.hostname;
+  if (!can("admin")) return [h("h1", {}, "Terminal"), h("p", { class: "dim" }, "Only administrators can use the terminal.")];
+  return [h("h1", {}, "Terminal"), h("p", { class: "dim" }, `You are root on ${name}. Commands run on the server itself.`), h("div", { id: "terminal" })];
 }
 
 // --- pages ---------------------------------------------------------------
@@ -604,7 +642,7 @@ function networkPage() {
 function systemPage() {
   const n = S.data.node;
   const power = (action, label, message) => button(label, action === "reboot" ? "refresh" : "power", () => confirmBox(`${label}?`, message, label, () => api("POST", "/power", { action })), "bad");
-  return [h("div", { class: "row" }, h("h1", { class: "grow" }, "System"), can("admin") && [button("Shell", "terminal-2", () => textConsole(`${n.hostname} shell`, "shell"), "main"),
+  return [h("div", { class: "row" }, h("h1", { class: "grow" }, "System"), can("admin") && [button("Terminal", "terminal-2", () => { location.hash = "#/terminal"; }, "main"),
     power("reboot", "Restart server", "All VMs and containers are shut down first."), power("poweroff", "Turn off server", "All VMs and containers are shut down. You need physical access to turn it on again.")]),
   h("dl", { class: "panel facts" }, [["RexerOS version", n.version], ["Host name", n.hostname], ["Processor", n.cpu_model], ["Cores", n.cores], ["Kernel", n.kernel], ["Uptime", ago(n.uptime)],
     ["Load", n.load.toFixed(2)], ["Hardware virtualization", n.kvm ? "On" : "Off"]].map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, String(v))))),
@@ -679,7 +717,7 @@ async function vmDevices(g) {
 }
 
 // --- shell ---------------------------------------------------------------
-const PAGES = [["dashboard", "Dashboard", "layout-dashboard"], ["servers", "Servers", "topology-star"], ["vms", "Virtual machines", "device-desktop"], ["containers", "Containers", "box"],
+const PAGES = [["dashboard", "Dashboard", "layout-dashboard"], ["terminal", "Terminal", "terminal-2"], ["servers", "Servers", "topology-star"], ["vms", "Virtual machines", "device-desktop"], ["containers", "Containers", "box"],
   ["apps", "App store", "apps"], ["storage", "Storage", "database"], ["backups", "Backups", "download"], ["network", "Network", "network"], ["firewall", "Firewall", "shield-check"], ["users", "Users", "user"], ["system", "System", "server-2"], ["settings", "Settings", "settings"]];
 const waiting = () => {
   const u = S.data.updates;
@@ -690,7 +728,7 @@ function render(force) {
   if (!S.data) return;
   const [name, id] = page();
   const current = PAGES.some(([p]) => p === name) ? name : "dashboard";
-  const content = { dashboard, servers: serversPage, vms: () => guestPage("vms", id), containers: () => guestPage("containers", id), apps: store, storage: storagePage, backups: backupsPage, network: networkPage, firewall: firewallPage, users: usersPage, system: systemPage, settings: settingsPage }[current]();
+  const content = { dashboard, terminal: terminalPage, servers: serversPage, vms: () => guestPage("vms", id), containers: () => guestPage("containers", id), apps: store, storage: storagePage, backups: backupsPage, network: networkPage, firewall: firewallPage, users: usersPage, system: systemPage, settings: settingsPage }[current]();
   const main = h("main", {}, content.flat(Infinity).filter(Boolean));
   const key = S.node + current + (id || "") + main.outerHTML;
   if (!force && key === drawn && root.querySelector("main")) return;
@@ -707,7 +745,8 @@ function render(force) {
     where.dataset.sign = sign;
     where.replaceChildren(...(members.length > 1 ? [select("server", members.map((m) => [m.id, `${m.name}${m.online === false ? " (not answering)" : ""}`]), now, { "aria-label": "Server", onchange: (e) => lookAt(e.target.value) })] : []));
   }
-  root.querySelector("nav").replaceChildren(...PAGES.filter(([p]) => p !== "users" || can("admin")).map(([p, label, ico]) => h("a", { href: `#/${p}`, "aria-current": p === current ? "page" : null }, icon(ico), label, p === "settings" && waiting() && h("span", { class: "badge", title: waiting() }, "Update"))));
+  root.querySelector("nav").replaceChildren(...PAGES.filter(([p]) => !["users", "terminal"].includes(p) || can("admin")).map(([p, label, ico]) => h("a", { href: `#/${p}`, "aria-current": p === current ? "page" : null }, icon(ico), label, p === "settings" && waiting() && h("span", { class: "badge", title: waiting() }, "Update"))));
+  showShell();
   if (focus) { const el = document.getElementById(focus); el?.focus(); if (caret !== null && caret !== undefined) el?.setSelectionRange?.(caret, caret); }
 }
 let busy = false;
@@ -745,6 +784,7 @@ async function refresh(again) {
 }
 function login() {
   closeConsole?.();
+  closeShell();
   if (root.querySelector(".login")) return;
   drawn = "";
   const error = h("p", { class: "err", role: "alert" });

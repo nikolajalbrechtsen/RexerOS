@@ -29,20 +29,27 @@ main() {
     chmod -R u=rwX,go=rX "$work/os/overlay"
     chmod 755 "$work"/os/overlay/usr/local/sbin/* "$work"/os/overlay/etc/initramfs-tools/{hooks,scripts/init-top}/*
     cp -r --no-preserve=ownership "$work/os/overlay/." /
-    find /usr/lib/rexeros.previous -delete 2>/dev/null || true
-    cp -a /usr/lib/rexeros /usr/lib/rexeros.previous
-    local part
+    # The new version is made beside the old one, so that a power cut leaves one of them complete.
+    local part new=/usr/lib/rexeros.new
+    find "$new" -delete 2>/dev/null || true
+    cp -a /usr/lib/rexeros "$new"
     for part in rexeros web catalog; do
-        find "/usr/lib/rexeros/$part" -mindepth 1 -delete
-        cp -r --no-preserve=ownership,mode "$work/$part/." "/usr/lib/rexeros/$part/"
+        mkdir -p "$new/$part"
+        find "$new/$part" -mindepth 1 -delete
+        cp -r --no-preserve=ownership,mode "$work/$part/." "$new/$part/"
     done
+    cp "$work/VERSION" "$new/VERSION"
     sed -i 's/^PRETTY_NAME=.*/PRETTY_NAME="RexerOS @VERSION@ (Debian 13)"/' /usr/lib/os-release
     systemctl daemon-reload
     sysctl -q -p /etc/sysctl.d/90-rexeros.conf
     systemctl enable -q rexeros-firewall.service
     # ZFS was installed before its module was built, so its first start failed.
     if modprobe zfs 2>/dev/null; then systemctl restart zfs-load-module.service && systemctl start zfs.target; fi
-    cp "$work/VERSION" /usr/lib/rexeros/VERSION
+    sync  # everything is on the disk before the new version takes over
+    mv --exchange -T "$new" /usr/lib/rexeros
+    find /usr/lib/rexeros.previous -delete 2>/dev/null || true
+    mv -T "$new" /usr/lib/rexeros.previous
+    sync
     find "$work" -mindepth 1 -delete
     rmdir "$work"
     echo "Done. The dashboard restarts now; sign in again."
@@ -55,7 +62,7 @@ main() {
             [ "$(curl -sko /dev/null -m 5 -w "%{http_code}" https://127.0.0.1:8006/api/overview)" = 401 ] && exit 0  # asks to sign in
             sleep 1
         done
-        find /usr/lib/rexeros -delete; mv /usr/lib/rexeros.previous /usr/lib/rexeros
+        mv --exchange -T /usr/lib/rexeros.previous /usr/lib/rexeros; sync
         systemctl restart rexeros
         echo "The new dashboard did not start, so the previous version was put back." \
             | tee -a /var/log/rexeros-upgrade.log >>/var/lib/rexeros/update/log

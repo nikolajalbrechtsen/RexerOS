@@ -23,7 +23,7 @@ app store are its own.
 - Users with a viewer, operator or admin role, and two-factor sign-in
 - Updates of RexerOS and the system packages from the dashboard, signed and with a way back
 - PCI and GPU passthrough to VMs
-- ISO uploads and downloads, storage overview, network overview, server shell
+- ISO uploads and downloads, storage overview, network overview, a root terminal
 
 ## Not there yet
 
