@@ -38,16 +38,17 @@ valid_cidr() { [[ $1 == */* ]] && valid_ip "${1%/*}" && [[ ${1#*/} =~ ^[0-9]{1,2
 
 disks() {  # whole, writable disks of 16 GB or more, without the install medium
     local live name size type ro model
-    live=$(lsblk -no PKNAME "$(findmnt -no SOURCE /run/live/medium 2>/dev/null)" 2>/dev/null | head -n1 || true)
+    # A USB stick can be mounted as a partition or as a whole disk
+    live=$(lsblk -snro NAME,TYPE "$(findmnt -no SOURCE /run/live/medium)" 2>/dev/null | awk '$2 == "disk" {print $1; exit}' || true)
     while read -r name size type ro model; do
         [ "$type" = disk ] && [ "$ro" = 0 ] && [ "$name" != "$live" ] && ((size >= 16000000000)) || continue
         printf '/dev/%s\t%s GB %s\n' "$name" "$((size / 1000000000))" "${model:-disk}"
     done < <(lsblk -bdnro NAME,SIZE,TYPE,RO,MODEL)
 }
-nics() {
+nics() {  # wired cards; a wireless card cannot carry the VMs' traffic
     local path
     for path in /sys/class/net/*; do
-        if [ -e "$path/device" ]; then basename "$path"; fi
+        if [ -e "$path/device" ] && [ ! -e "$path/phy80211" ]; then basename "$path"; fi
     done
 }
 
@@ -89,7 +90,11 @@ ask_questions() {
         ask --msgbox "Use only letters, numbers and dashes." 8 50
     done
     items=()
-    while read -r line; do items+=("$line" "$(cat "/sys/class/net/$line/address")"); done < <(nics)
+    for line in $(nics); do ip link set "$line" up 2>>"$LOG" || true; done
+    sleep 4  # until the cards see their cables
+    while read -r line; do
+        items+=("$line" "$(cat "/sys/class/net/$line/address")$([ "$(cat "/sys/class/net/$line/carrier" 2>/dev/null)" = 1 ] && echo ", cable connected" || true)")
+    done < <(nics)
     if [ ${#items[@]} -eq 0 ]; then
         echo "No network card was found." >>"$LOG"; return 1
     fi
@@ -120,6 +125,7 @@ ask_questions() {
 valid_zone() { [[ $ZONE =~ ^[A-Za-z0-9_+/-]+$ ]] && [ -f "/usr/share/zoneinfo/$ZONE" ]; }
 
 check_answers() {
+    say "Disks: $(disks | cut -f1 | tr '\n' ' ')"
     [ -n "$NIC" ] || NIC=$(nics | head -n1)
     [ -b "$DISK" ] && [ "$(lsblk -dno TYPE "$DISK")" = disk ] || { say "Not a disk: $DISK"; return 1; }
     valid_host "$HOST" || { say "Invalid server name"; return 1; }
@@ -172,7 +178,8 @@ install_system() {
     local net=$TARGET/etc/systemd/network
     mkdir -p "$net"
     printf '[NetDev]\nName=vmbr0\nKind=bridge\nMACAddress=%s\n\n[Bridge]\nSTP=no\nForwardDelaySec=0\n' "$(cat "/sys/class/net/$NIC/address")" >"$net/10-vmbr0.netdev"
-    printf '[Match]\nName=%s\n\n[Network]\nBridge=vmbr0\n' "$NIC" >"$net/20-uplink.network"
+    # By address, because a card's name can change when another card is added
+    printf '[Match]\nMACAddress=%s\nKind=!*\n\n[Network]\nBridge=vmbr0\n' "$(cat "/sys/class/net/$NIC/address")" >"$net/20-uplink.network"
     if [ "$MODE" = static ]; then
         printf '[Match]\nName=vmbr0\n\n[Network]\nAddress=%s\nGateway=%s\nDNS=%s\n' "$ADDRESS" "$GATEWAY" "$DNS" >"$net/30-vmbr0.network"
     else
@@ -196,6 +203,10 @@ install_system() {
     chroot "$TARGET" update-initramfs -u >>"$LOG" 2>&1
     chroot "$TARGET" grub-install --target=i386-pc "$DISK" >>"$LOG" 2>&1
     chroot "$TARGET" grub-install --target=x86_64-efi --efi-directory=/boot/efi --removable --no-nvram >>"$LOG" 2>&1
+    if [ -d /sys/firmware/efi/efivars ]; then  # an entry in the computer's boot menu; the line above works without it
+        chroot "$TARGET" grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=RexerOS >>"$LOG" 2>&1 \
+            || say "No entry was added to the computer's boot menu"
+    fi
     chroot "$TARGET" update-grub >>"$LOG" 2>&1
 
     cp "$LOG" "$TARGET/var/log/rexeros-install.log"
@@ -215,6 +226,11 @@ main() {
     install_system
     if [ -z "$UNATTENDED" ]; then
         whiptail --title "$TITLE" --msgbox "RexerOS is installed.\n\nRemove the installation medium, then press Enter to restart. The address of the dashboard is shown on this screen after the restart." 12 66 || true
+        # The medium may be gone now and every program with it, so the shell itself asks the kernel to restart.
+        # The disk was already unmounted.
+        trap - ERR
+        echo 1 >/proc/sys/kernel/sysrq
+        echo b >/proc/sysrq-trigger
     fi
     if [ "$FINISH" = poweroff ]; then systemctl poweroff; else systemctl reboot; fi
 }

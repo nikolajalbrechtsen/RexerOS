@@ -20,6 +20,7 @@ input[type=checkbox]{accent-color:var(--green);width:16px;height:16px}
 .shell{display:grid;grid-template-columns:200px minmax(0,1fr);min-height:calc(100vh - 57px)}
 nav{padding:12px 10px;border-right:1px solid var(--line);display:flex;flex-direction:column;gap:2px}
 nav a{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:8px;color:#a3b8aa;text-decoration:none}
+nav .badge{margin-left:auto;padding:1px 8px;border-radius:999px;background:#3ddc84;color:#06210f;font-size:12px;font-weight:600}
 nav a:hover{background:var(--panel)}nav a[aria-current]{background:var(--deep);color:#5ff09a}
 main{padding:20px;display:flex;flex-direction:column;gap:18px;min-width:0}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;min-width:0}

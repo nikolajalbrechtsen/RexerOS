@@ -86,7 +86,7 @@ class Updates:
     def __init__(self, current, path=f"{DATA_DIR}/updates.json", folder=FOLDER, token=TOKEN):
         self.current, self._path, self._folder, self._token = current, path, folder, token
         os.makedirs(folder, mode=0o700, exist_ok=True)
-        self.data = {"auto": True, "checked": 0, "latest": None, "packages": [], "error": None,
+        self.data = {"auto": True, "checked": 0, "latest": None, "packages": [], "error": None, "denied": False,
                      **load_json(path, {})}
         self._lock = asyncio.Lock()
         self._again = 0
@@ -123,12 +123,15 @@ class Updates:
     # --- looking for updates ----------------------------------------------
     async def check(self):
         async with self._lock:
-            errors = []
+            errors, denied = [], False
             try:
                 async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as http:
                     async with http.get(RELEASES, headers=self._headers("application/vnd.github+json")) as reply:
                         if reply.status in (401, 403, 404):
-                            errors.append("GitHub did not show the releases. The project is private, so add an access "
+                            denied = True
+                            errors.append("GitHub did not accept the access token. It may have expired, or it is not for the "
+                                          "RexerOS repository." if self._read_token() else
+                                          "GitHub did not show the releases. The project is private, so add an access "
                                           "token, or install an update file.")
                         else:
                             reply.raise_for_status()
@@ -142,7 +145,7 @@ class Updates:
                     self.data["packages"] = sorted(re.findall(r"^Inst (\S+)", out, re.M))
             except ApiError as err:
                 errors.append(f"The package lists could not be updated: {err.message[-200:]}")
-            self.data.update(checked=time.time(), error=" ".join(errors) or None)
+            self.data.update(checked=time.time(), error=" ".join(errors) or None, denied=denied)
             self._save()
 
     async def tick(self):
@@ -162,13 +165,21 @@ class Updates:
         code, out = await run("sh", "-c", "linux-version list | linux-version sort | tail -n 1", check=False)
         return code == 0 and bool(out.strip()) and out.strip() != platform.release()
 
-    async def status(self, admin):
+    def _latest(self):
         latest = self.data["latest"]
-        if latest and version_key(latest["version"]) <= version_key(self.current):
-            latest = None
+        return latest if latest and version_key(latest["version"]) > version_key(self.current) else None
+
+    def waiting(self):
+        """What the menu shows on every page."""
+        latest = self._latest()
+        return {"version": latest and latest["version"], "packages": len(self.data["packages"])}
+
+    async def status(self, admin):
+        latest = self._latest()
         result = {"version": self.current, "auto": self.data["auto"], "checked": self.data["checked"],
                   "latest": latest and {k: latest[k] for k in ("version", "notes", "size")},
-                  "packages": self.data["packages"], "error": self.data["error"], "token": bool(self._read_token()),
+                  "packages": self.data["packages"], "error": self.data["error"],
+                  "denied": self.data["denied"], "token": bool(self._read_token()),
                   "checking": self._lock.locked(), "running": await self.running(),
                   "restart": await self._restart_needed(), "log": [], "result": None}
         if admin:

@@ -19,7 +19,9 @@ main() {
     sed -i -E '/^deb /{/ contrib/! s/ main/ main contrib/}' /etc/apt/sources.list
     export DEBIAN_FRONTEND=noninteractive LC_ALL=C
     apt-get update -q >/var/log/rexeros-upgrade.log 2>&1
-    grep -v '^#' "$work/os/packages.txt" | tr ' ' '\n' | grep -vx 'live-boot' | grep . \
+    local skip=live-boot
+    if systemd-detect-virt -q --vm; then skip='live-boot|firmware-.*'; fi  # a VM has no use for firmware
+    grep -v '^#' "$work/os/packages.txt" | tr ' ' '\n' | grep -vxE "$skip" | grep . \
         | xargs apt-get install -y -q --no-install-recommends -o Dpkg::Options::=--force-confold >>/var/log/rexeros-upgrade.log 2>&1 \
         || { tail -n 15 /var/log/rexeros-upgrade.log >&2; false; }
 

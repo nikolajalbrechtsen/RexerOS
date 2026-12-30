@@ -2,6 +2,8 @@
 linux-image-amd64 live-boot systemd-sysv systemd-resolved systemd-timesyncd libpam-systemd dbus
 grub-pc-bin grub-efi-amd64-bin grub2-common efibootmgr initramfs-tools zstd apparmor
 amd64-microcode intel-microcode firmware-linux-free firmware-realtek firmware-bnx2 firmware-bnx2x
+# Graphics and network cards of physical computers
+firmware-amd-graphics firmware-intel-graphics firmware-intel-misc firmware-misc-nonfree firmware-nvidia-graphics
 # Tools
 iproute2 iputils-ping ca-certificates curl wget nano less procps kmod udev pciutils usbutils
 openssh-server whiptail parted gdisk dosfstools e2fsprogs squashfs-tools xz-utils openssl
