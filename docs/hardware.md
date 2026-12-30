@@ -2,7 +2,7 @@
 
 You need a 64-bit PC with a wired network connection, 8 GB of memory or more, and a disk that may be erased.
 
-1. **Make the USB stick.** Write `rexeros-0.4.1-amd64.iso` to a USB stick of 1 GB or more with balenaEtcher, or
+1. **Make the USB stick.** Write `rexeros-0.4.2-amd64.iso` to a USB stick of 1 GB or more with balenaEtcher, or
    with Rufus in *DD image* mode. This erases the stick.
 2. **Set the BIOS.** Turn Secure Boot **off** and virtualization **on** (Intel VT-x, or AMD SVM).
    Turn VT-d or AMD IOMMU on as well if a VM should get a graphics card.

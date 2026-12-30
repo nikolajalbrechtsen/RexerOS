@@ -902,14 +902,26 @@ async def test_images_are_unpacked_one_at_a_time(monkeypatch):
     assert most == 1
 
 
-async def test_a_page_from_before_an_update_loads_itself_again(client):
-    """Old pages compare the versions of two overviews. Newer ones say that they can do it by themselves."""
-    head = await sign_in(client)
+async def test_page_files_have_an_address_of_their_own_in_each_version(client, tmp_path, monkeypatch):
+    """Some caches keep old scripts no matter what the server says."""
+    (tmp_path / "web").mkdir()
+    for name in ("index.html", "app.js", "style.css", "logo.svg"):
+        (tmp_path / "web" / name).write_bytes((ROOT / "web" / name).read_bytes())
+    monkeypatch.setattr(server, "LIB", str(tmp_path))
 
-    async def versions(extra):
-        return {(await (await client.get("/api/overview", headers={**head, **extra})).json())["node"].get("version") for _ in range(3)}
+    async def script():
+        text = await (await client.get("/")).text()
+        assert not re.search(r'"/static/[^"?]*"', text)
+        return re.search(r'"(/static/app\.js\?v=[0-9a-f]+)"', text)[1]
 
-    browser = {"Sec-Fetch-Site": "same-origin"}
-    assert len(await versions(browser)) == 3
-    assert len(await versions({**browser, "X-RexerOS-Page": "1"})) == 1
-    assert len(await versions({})) == 1  # scripts
+    first = await script()
+    assert first == await script()
+    (tmp_path / "web/app.js").write_text("// newer")
+    assert await script() != first
+
+
+async def test_the_version_stays_the_same(client):
+    """A page loads itself again when it changes."""
+    head = {**await sign_in(client), "Sec-Fetch-Site": "same-origin"}
+    seen = [(await (await client.get("/api/overview", headers=head)).json())["node"].get("version") for _ in range(3)]
+    assert len(set(seen)) == 1

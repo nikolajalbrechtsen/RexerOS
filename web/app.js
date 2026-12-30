@@ -21,7 +21,7 @@ function icon(name) {
   svg.setAttribute("class", "i");
   svg.setAttribute("aria-hidden", "true");
   const use = document.createElementNS(ns, "use");
-  use.setAttribute("href", `/static/icons.svg#${name}`);
+  use.setAttribute("href", `/static/icons.svg${new URL(import.meta.url).search}#${name}`); // as new as this file
   svg.append(use);
   return svg;
 }
@@ -58,7 +58,7 @@ function lookAt(node, hash) {
   return refresh(true);
 }
 async function api(method, path, body) {
-  const options = { method, headers: { "X-RexerOS": "1", "X-RexerOS-Page": "1" } };
+  const options = { method, headers: { "X-RexerOS": "1" } };
   if (body !== undefined) { options.body = JSON.stringify(body); options.headers["Content-Type"] = "application/json"; }
   let reply;
   try { reply = await fetch(address(path), options); } catch { throw new Error("The server is not answering."); }
@@ -724,7 +724,10 @@ async function refresh(again) {
       : { servers: "/cluster", apps: "/apps", storage: "/storage", network: "/network", backups: "/backups", firewall: "/firewall", users: can("admin") && "/users", system: "/system", settings: "/system" }[slot];
     const [data, more] = await Promise.all([api("GET", "/overview"), extra ? api("GET", extra) : null]);
     if (node !== S.node) return; // another server was chosen meanwhile
-    if (!node && S.version && S.version !== data.node.version) return location.reload(); // S.version outlives a sign-in, S.data does not
+    if (!node && S.version && S.version !== data.node.version && sessionStorage.getItem("loaded") !== data.node.version) {
+      sessionStorage.setItem("loaded", data.node.version); // never more than once for a version
+      return location.reload();
+    }
     if (!node) { S.version = data.node.version; S.home = data.cluster?.me || ""; sessionStorage.setItem("home", S.home); }
     S.data = data;
     if (more && slot) S[slot] = more;
