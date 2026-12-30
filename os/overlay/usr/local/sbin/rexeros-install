@@ -226,6 +226,11 @@ main() {
     install_system
     if [ -z "$UNATTENDED" ]; then
         whiptail --title "$TITLE" --msgbox "RexerOS is installed.\n\nRemove the installation medium, then press Enter to restart. The address of the dashboard is shown on this screen after the restart." 12 66 || true
+        # The medium may be gone now and every program with it, so the shell itself asks the kernel to restart.
+        # The disk was already unmounted.
+        trap - ERR
+        echo 1 >/proc/sys/kernel/sysrq
+        echo b >/proc/sysrq-trigger
     fi
     if [ "$FINISH" = poweroff ]; then systemctl poweroff; else systemctl reboot; fi
 }
