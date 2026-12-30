@@ -8,6 +8,10 @@ app store are its own.
 
 **Version 0.4 is an early test release.** Use a spare machine or a VM without important data.
 
+<a href="https://github.com/nikolajalbrechtsen/RexerOS/releases/download/v0.4.4/rexeros-0.4.4-amd64.iso"><img src="docs/download.svg" width="300" alt="Download Latest ISO"></a>
+
+RexerOS 0.4.4, about 800 MB. [What is new](https://github.com/nikolajalbrechtsen/RexerOS/releases/tag/v0.4.4) · [Checksum](https://github.com/nikolajalbrechtsen/RexerOS/releases/download/v0.4.4/rexeros-0.4.4-amd64.iso.sha256) · [All versions](https://github.com/nikolajalbrechtsen/RexerOS/releases)
+
 ## What works in 0.4
 
 - Bootable installer for BIOS and UEFI (Secure Boot must be off)
