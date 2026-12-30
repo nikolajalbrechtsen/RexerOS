@@ -1,6 +1,6 @@
 // RexerOS dashboard. All text reaches the page through text nodes, never as HTML.
 const root = document.getElementById("app");
-const S = { data: null, images: null, storage: null, apps: null, network: null, system: null, backups: null, firewall: null, users: null, tab: {}, search: "", seen: new Map() };
+const S = { data: null, images: null, storage: null, apps: null, network: null, system: null, backups: null, firewall: null, users: null, servers: null, node: sessionStorage.getItem("node") || "", home: sessionStorage.getItem("home") || "", tab: {}, search: "", seen: new Map() };
 let closeConsole = null;
 
 // --- helpers -------------------------------------------------------------
@@ -42,14 +42,29 @@ function toast(text, bad = false) {
   document.getElementById("toasts").append(el);
   setTimeout(() => el.remove(), bad ? 9000 : 4500);
 }
+// Requests about guests go to the server being looked at; sessions and the cluster belong to the one signed in to.
+const address = (path) => (S.node && !/^\/(login|logout|account|cluster)\b/.test(path) ? `/api/nodes/${S.node}${path}` : `/api${path}`);
+function lookAt(node, hash) {
+  if (node === S.home) node = "";
+  if (hash) history.replaceState(null, "", hash);
+  if (node !== S.node) {
+    closeConsole?.();
+    S.node = node;
+    document.getElementById("where")?.removeAttribute("data-sign");
+    drawn = ""; // draw everything again, also the chooser
+    sessionStorage.setItem("node", node);
+    Object.assign(S, { images: null, storage: null, apps: null, network: null, system: null, backups: null, firewall: null, users: null, tab: {}, search: "", seen: new Map() });
+  }
+  return refresh(true);
+}
 async function api(method, path, body) {
   const options = { method, headers: { "X-RexerOS": "1" } };
   if (body !== undefined) { options.body = JSON.stringify(body); options.headers["Content-Type"] = "application/json"; }
   let reply;
-  try { reply = await fetch("/api" + path, options); } catch { throw new Error("The server is not answering."); }
+  try { reply = await fetch(address(path), options); } catch { throw new Error("The server is not answering."); }
   const data = await reply.json().catch(() => ({}));
   if (reply.status === 401 && path !== "/login") { S.data = null; login(); }
-  if (!reply.ok) throw Object.assign(new Error(data.error || `Request failed (${reply.status}).`), { needCode: data.need_code });
+  if (!reply.ok) throw Object.assign(new Error(data.error || `Request failed (${reply.status}).`), { needCode: data.need_code, status: reply.status });
   return data;
 }
 async function attempt(work, message) {
@@ -92,6 +107,7 @@ const select = (name, options, value, extra = {}) => h("select", { name, ...extr
   options.map(([v, l]) => h("option", { value: v, selected: v === value }, l)));
 const confirmBox = (title, message, label, work) => dialog(title, h("p", { class: "dim", style: "margin:14px 0" }, message), work, label, "bad");
 
+const cpuSelect = (value) => select("cpu_type", [["host", "Same as this server (fastest)"], ["portable", "Portable (moves between different processors while running)"]], value);
 async function createVM() {
   let isos;
   try { isos = (await api("GET", "/storage")).isos; } catch (err) { return toast(err.message, true); }
@@ -104,14 +120,14 @@ async function createVM() {
     field("Installation image", select("iso", [["", isos.length ? "None" : "None. Add one under Storage"], ...isos.map((i) => [i.name, i.name])]), true),
     field("System type", os), field("Firmware", firmware),
     field("CPU cores", number("cores", 2, 1, 128)), field("Memory (MB)", number("memory", 2048, 128, 4194304)),
-    field("Disk size (GB)", number("disk", 32, 1, 65536)), field("Storage", storageSelect()),
+    field("Disk size (GB)", number("disk", 32, 1, 65536)), field("Storage", storageSelect()), S.data.cluster && field("Processor type", cpuSelect("host"), true),
     tick("autostart", "Start with server"), tick("start", "Start now", true)),
   async (f) => {
     const e = f.elements;
     const made = await api("POST", "/vms", {
       name: e.name.value, iso: e.iso.value, os: e.os.value, firmware: e.firmware.value,
       cores: +e.cores.value, memory: +e.memory.value, disk: +e.disk.value, storage: e.storage.value,
-      autostart: e.autostart.checked, start: e.start.checked,
+      autostart: e.autostart.checked, start: e.start.checked, cpu_type: e.cpu_type?.value || "host",
     });
     location.hash = `#/vms/${made.id}`;
   }, "Create");
@@ -147,15 +163,35 @@ async function editGuest(g) {
     field("CPU cores", number("cores", g.cores, 1, 128)),
     field("Memory (MB)", number("memory", Math.round(g.memory / 1048576), 64, 4194304)),
     vm && field("Disc in drive", select("iso", [["", "Empty"], ...isos.map((i) => [i.name, i.name])], g.iso || ""), true),
+    vm && field("Processor type", cpuSelect(g.cpu_type || "host"), true),
     tick("autostart", "Start with server", g.autostart),
-    vm && g.status !== "stopped" && h("p", { class: "dim wide" }, "Shut the VM down to change CPU or memory.")),
+    vm && g.status !== "stopped" && h("p", { class: "dim wide" }, "Shut the VM down to change CPU, memory or processor type.")),
   async (f) => {
     const e = f.elements;
     const body = { name: e.name.value, cores: +e.cores.value, memory: +e.memory.value, autostart: e.autostart.checked };
-    if (vm) body.iso = e.iso.value;
+    if (vm) Object.assign(body, { iso: e.iso.value, cpu_type: e.cpu_type.value });
     await api("PATCH", `/${vm ? "vms" : "containers"}/${g.id}`, body);
     toast("Saved");
   });
+}
+
+function moveGuest(g) {
+  const vm = g.kind === "vm", on = g.status !== "stopped";
+  const others = S.data.cluster.members.filter((m) => !m.me);
+  const ready = others.filter((m) => m.online);
+  if (!ready.length) return toast("The other servers are not answering.", true);
+  const storage = h("select", { name: "storage" });
+  const fill = () => storage.replaceChildren(...(ready.find((m) => m.id === node.value).storages || ["local"]).map((n) => h("option", { value: n }, n === "local" ? "local (system disk)" : n)));
+  const node = select("node", ready.map((m) => [m.id, m.name]), ready[0].id, { onchange: fill });
+  fill();
+  dialog(`Move ${g.name}`, h("div", { class: "form" }, field("To server", node, !vm), vm && field("Storage", storage),
+    vm && g.status === "running" && field("How", select("mode", [["live", "While it runs"], ["off", "Shut down, move, start again"]], "live"), true),
+    h("p", { class: "dim wide" }, vm ? "Its disk, settings, firewall rules and network card address go along. Backups stay on this server."
+      : `Its files, snapshots, settings and firewall rules go along. Backups stay on this server.${on ? " It is off during the move and starts again on the other server." : ""}`)),
+  async (f) => {
+    await api("POST", `/${vm ? "vms" : "containers"}/${g.id}/move`, { node: node.value, mode: f.elements.mode?.value || "off", storage: vm ? storage.value : "local" });
+    toast(FOLLOW);
+  }, "Move");
 }
 
 // --- consoles ------------------------------------------------------------
@@ -172,7 +208,7 @@ function openConsole(title, start) {
   start(screen, note, tools).then((fn) => { stop = fn; if (!view.isConnected) fn(); })
     .catch((err) => { note.textContent = err.message; });
 }
-const wsURL = (path) => `${location.protocol === "http:" ? "ws" : "wss"}://${location.host}/api/ws/${path}`;
+const wsURL = (path) => `${location.protocol === "http:" ? "ws" : "wss"}://${location.host}${address(`/ws/${path}`)}`;
 function vmConsole(g) {
   openConsole(g.name, async (screen, note, tools) => {
     const { default: RFB } = await import("/novnc/core/rfb.js");
@@ -218,7 +254,7 @@ function guestTable(guests) {
     h("tbody", {}, guests.map((g) => {
       const link = `#/${g.kind === "vm" ? "vms" : "containers"}/${g.id}`;
       return h("tr", { class: "go", onclick: () => { location.hash = link; } }, h("td", {}, g.id), h("td", {}, h("a", { href: link }, g.name)),
-        h("td", {}, g.kind === "vm" ? "VM" : "Container"), h("td", {}, bytes(g.memory)), h("td", {}, g.ip || "–"), h("td", {}, status(g.status)));
+        h("td", {}, g.kind === "vm" ? "VM" : g.app ? "App" : "Container"), h("td", {}, bytes(g.memory)), h("td", {}, g.ip || "–"), h("td", {}, status(g.status)));
     }))));
 }
 function taskList(tasks) {
@@ -270,6 +306,7 @@ function guestPage(kind, id) {
             can("admin") && button("Delete", "trash", () => confirmBox(`Delete ${g.name}?`, "This also deletes its disk. It cannot be undone.", "Delete",
               async () => { await api("DELETE", base); location.hash = `#/${kind}`; }), "bad")],
         can("admin") && button("Edit", "settings", () => editGuest(g)),
+        can("admin") && S.data.cluster?.members.length > 1 && button("Move", "server-2", () => moveGuest(g)),
         can("admin") && vm && button("Devices", "cpu", () => vmDevices(g))),
       h("div", { class: "tabs", role: "navigation", "aria-label": g.name }, TABS.map(([t, label]) => h("a", { href: `#/${kind}/${g.id}/${t}`, "aria-current": t === tab ? "page" : null }, label))),
       tab !== "summary" ? guestTab(g, base, tab) : [h("div", { class: "cards" }, meter("CPU", g.cpu, `${Math.round(g.cpu)}%`, `${g.cores} ${g.cores === 1 ? "core" : "cores"}`),
@@ -332,7 +369,7 @@ function backupTable(list, names) {
 }
 function restoreBackup(b) {
   const exists = S.data.guests.some((g) => g.id === b.guest);
-  const mode = select("mode", [...(b.guest === 900 ? [] : [["copy", "As a new copy"]]), ["same", exists ? `Replace ${b.guest_name} (${b.guest})` : `As ${b.guest_name} (${b.guest})`]], exists ? "copy" : "same");
+  const mode = select("mode", [...(b.guest === 900 && b.kind === "vm" ? [] : [["copy", "As a new copy"]]), ["same", exists ? `Replace ${b.guest_name} (${b.guest})` : `As ${b.guest_name} (${b.guest})`]], exists ? "copy" : "same");
   dialog(`Restore ${b.guest_name}`, h("div", { class: "form" }, field("Restore", mode, true), b.kind === "vm" && field("Put the disk on", storageSelect(), true),
     exists && h("p", { class: "warn wide" }, "Replacing loses everything changed since the backup. The guest must be shut down first.")),
   async (f) => { await api("POST", "/backups/restore", { storage: b.storage, name: b.name, copy: mode.value === "copy", target: f.elements.storage?.value }); toast(FOLLOW); }, "Restore");
@@ -404,8 +441,8 @@ async function setupTotp() {
     dialog("Save your recovery codes", [h("p", { class: "dim", style: "margin:10px 0" }, "Two-factor sign-in is on. If you lose your phone, each of these codes works once in place of a code. They are not shown again."), h("pre", { style: "margin-bottom:14px;color:var(--text)" }, recovery.join("\n"))]);
   }, "Turn on");
 }
-function account() {
-  const { user, role, totp } = S.data;
+async function account() {
+  const { user, role, totp } = S.node ? await (await fetch("/api/overview")).json() : S.data;
   const box = dialog("Your account", h("div", { style: "display:flex;flex-direction:column;gap:14px;margin:14px 0" }, h("p", { class: "dim" }, `Signed in as ${user}, ${role}. Two-factor sign-in is ${totp ? "on" : "off"}.`),
     h("div", { class: "row" }, totp ? button("Turn off two-factor", "key", () => { box.close(); dialog("Turn off two-factor sign-in", h("div", { class: "form" }, field("Code from your app", text("code", "", { autocomplete: "one-time-code" }), true)), async (f) => api("POST", "/account/totp", { step: "disable", code: f.elements.code.value }), "Turn off", "bad"); }, "bad")
       : button("Turn on two-factor", "key", () => { box.close(); setupTotp(); }, "main"),
@@ -424,13 +461,13 @@ async function createPool() {
 }
 function installApp(app) {
   const env = (app.settings || []).filter((s) => s.type !== "secret");
-  dialog(`Install ${app.name}`, [app.note && h("p", { class: "dim", style: "margin-top:10px" }, app.note),
+  dialog(`Install ${app.name}`, [h("p", { class: "dim", style: "margin-top:10px" }, "It gets its own Debian container and its own address on your network.", app.note && ` ${app.note}`),
     h("div", { class: "form" }, env.map((s) => field(s.label, s.type === "port" ? number(s.key, s.default, 1, 65535) : text(s.key, s.default, { required: false }))))],
   async (f) => {
     const settings = Object.fromEntries(env.map((s) => [s.key, s.type === "port" ? +f.elements[s.key].value : f.elements[s.key].value]));
     await api("POST", `/apps/${app.id}/deploy`, { settings });
-    toast(`Installing ${app.name}`);
-  }, "Deploy");
+    toast(`Installing ${app.name}. Follow it under Dashboard.`);
+  }, "Install");
 }
 function customApp() {
   dialog("Custom compose app", h("div", { class: "form" }, field("Name", text("name", "", { pattern: "[a-z0-9][a-z0-9-]*", placeholder: "my-app" })),
@@ -442,17 +479,14 @@ function customApp() {
     toast(`Installing ${e.name.value}`);
   }, "Deploy");
 }
-function setupStore() {
-  dialog("Set up the app store", [h("p", { class: "dim", style: "margin-top:10px" }, "Apps run in their own virtual machine, so a faulty app cannot reach the server itself. RexerOS downloads Debian and installs Docker for you."),
-    h("div", { class: "form" }, field("CPU cores", number("cores", 2, 1, 128)), field("Memory (MB)", number("memory", 2048, 1024, 1048576)), field("Disk size (GB)", number("disk", 40, 10, 65536)))],
-  async (f) => { await api("POST", "/apps/setup", { cores: +f.elements.cores.value, memory: +f.elements.memory.value, disk: +f.elements.disk.value }); }, "Set up");
-}
 function manageApp(a) {
   const secrets = Object.entries(a.env || {}).filter(([k]) => /PASSWORD/.test(k));
   const go = (action) => async () => { if (await attempt(() => api("POST", `/apps/${a.id}/action`, { action }), "Started. Follow it under Dashboard.")) box.close(); };
   const box = dialog(a.name, h("div", { style: "display:flex;flex-direction:column;gap:14px;margin:14px 0" },
     a.note && h("p", { class: "dim" }, a.note),
     secrets.length && h("dl", { class: "facts" }, secrets.map(([k, v]) => h("div", {}, h("dt", {}, k === "ADMIN_PASSWORD" ? "Admin password" : "Database password"), h("dd", {}, h("code", {}, v))))),
+    a.old && can("admin") && h("div", { class: "row" }, h("p", { class: "dim grow" }, "This app is in the old docker-apps VM. Moving copies its data; the app is off meanwhile, and its address changes."),
+      button("Move to its own container", "box", async () => { if (await attempt(() => api("POST", `/apps/${a.id}/move`, {}), FOLLOW)) box.close(); }, "main")),
     h("div", { class: "row" }, a.state === "running" ? button("Stop", "player-stop", go("stop")) : button("Start", "player-play", go("start")),
       button("Restart", "refresh", go("restart")), button("Update", "download", go("update")),
       button("Logs", "list-details", async () => {
@@ -460,41 +494,81 @@ function manageApp(a) {
       }),
       can("admin") && button("Remove", "trash", () => {
         box.close();
-        dialog(`Remove ${a.name}?`, h("div", { class: "form" }, tick("wipe", "Also delete the app's data. This cannot be undone.")), async (f) => {
-          await api("DELETE", `/apps/${a.id}${f.elements.wipe.checked ? "?data=delete" : ""}`); toast(`Removing ${a.name}`);
-        }, "Remove", "bad");
+        confirmBox(`Remove ${a.name}?`, a.old ? "This deletes the app and all its data. It cannot be undone." : "This deletes the app, its container and all its data. It cannot be undone. Take a backup first if you may want it back.", "Remove",
+          async () => { await api("DELETE", `/apps/${a.id}`); toast(`Removing ${a.name}`); });
       }, "bad"))));
 }
 function store() {
   const a = S.apps;
   if (!a) return [h("h1", {}, "App store"), h("p", { class: "dim" }, "Loading")];
-  const ready = a.vm && a.vm.status === "running" && !a.busy && !a.error;
   const find = S.search.toLowerCase();
-  const have = new Map(a.installed.map((i) => [i.id, i]));
   const shown = a.catalog.filter((c) => `${c.name} ${c.description} ${c.category}`.toLowerCase().includes(find));
-  const running = S.data.tasks.find((t) => t.title === "Set up app store" && t.state === "running");
+  const old = a.installed.filter((i) => i.old);
   return [h("div", { class: "row" }, h("h1", { class: "grow" }, "App store"),
     h("input", { id: "search", type: "search", placeholder: "Search apps", "aria-label": "Search apps", style: "width:220px", value: S.search, oninput: (e) => { S.search = e.target.value; render(); } }),
-    ready && can("admin") && button("Custom compose", "file-code", customApp)),
-  a.busy ? h("div", { class: "panel warn" }, `Setting up the app store. ${running?.log.at(-1) || ""} ${running?.progress ? running.progress + "%" : ""}`)
-    : !a.vm ? h("div", { class: "panel row" }, h("p", { class: "grow" }, "Set up the app store once, then install apps with one click."), can("admin") && button("Set up", "apps", setupStore, "main"))
-      : a.vm.status !== "running" ? h("div", { class: "panel row" }, h("p", { class: "grow" }, "The apps VM is off."), button("Start", "player-play", () => attempt(() => api("POST", `/vms/${a.vm.id}/action`, { action: "start" }), "Starting"), "main"))
-        : a.error ? h("div", { class: "panel warn" }, a.error) : null,
+    can("admin") && button("Custom compose", "file-code", customApp)),
+  old.length > 0 && h("div", { class: "panel" }, h("p", {}, "Apps marked “old VM” still share the docker-apps VM. Open Manage to move each one into its own container, with its data. Then you can delete that VM."),
+    a.vm && a.vm.status !== "running" && h("div", { class: "row", style: "margin-top:8px" }, h("p", { class: "warn grow" }, "The docker-apps VM is off."), can("operator") && button("Start", "player-play", () => attempt(() => api("POST", `/vms/${a.vm.id}/action`, { action: "start" }), "Starting"), "main"))),
   a.installed.length > 0 && h("div", { class: "panel" }, h("h2", { style: "margin-bottom:8px" }, "Installed"),
-    h("div", { class: "scroll" }, h("table", {}, h("tbody", {}, a.installed.map((i) => h("tr", {}, h("td", {}, i.name), h("td", {}, status(i.state)),
-      h("td", {}, i.url && i.state !== "stopped" ? h("a", { href: i.url, target: "_blank", rel: "noopener noreferrer" }, i.url) : "–"),
-      h("td", {}, can("operator") && button("Manage", "settings", () => manageApp(i))))))))),
-  h("div", { class: "store" }, shown.map((c) => h("div", { class: "panel app" }, icon(c.icon), h("h3", {}, c.name), h("p", {}, c.description),
-    have.has(c.id) ? button("Installed", "check", () => manageApp(have.get(c.id))) : can("admin") && button("Install", null, () => (ready ? installApp(c) : toast("Set up and start the app store first.", true)), "main")))),
+    table(["App", "State", "Address", "Container", ""], a.installed.map((i) => [i.name, status(i.state),
+      i.url && i.state !== "stopped" ? h("a", { href: i.url, target: "_blank", rel: "noopener noreferrer" }, i.url) : "–",
+      i.old ? h("span", { class: "dim" }, "old VM") : h("a", { href: `#/containers/${i.id}` }, `${i.guest} (${i.id})`),
+      can("operator") && button("Manage", "settings", () => manageApp(i))]))),
+  h("div", { class: "store" }, shown.map((c) => {
+    const count = a.installed.filter((i) => i.app === c.id).length;
+    return h("div", { class: "panel app" }, icon(c.icon), h("h3", {}, c.name, count > 0 && h("span", { class: "ok", style: "font-weight:400;font-size:13px" }, count > 1 ? ` ${count} installed` : " Installed")), h("p", {}, c.description),
+      can("admin") && button(count ? "Install another" : "Install", null, () => installApp(c), count ? "" : "main"));
+  })),
   !shown.length && h("p", { class: "empty" }, "No apps match your search.")];
 }
-const uploadISO = () => uploadFile("Upload image", "ISO file", ".iso,.img", (file) => `/api/isos/${encodeURIComponent(file.name.replace(/[^A-Za-z0-9._+-]/g, "-"))}`);
-function uploadFile(title, label, accept, address, then) {
+function addServer() {
+  const code = h("label", { class: "wide", hidden: true }, "Two-factor code", h("input", { name: "code", inputmode: "numeric", autocomplete: "off" }));
+  let found = null;
+  dialog("Add a server", h("div", { class: "form" }, field("Address of the other server", text("address", "", { placeholder: "192.168.1.51" }), true),
+    h("p", { class: "dim wide" }, "It must run RexerOS 0.4 or newer and must not be in another cluster. Its VMs and containers stay as they are.")),
+  async (f) => {
+    found = await api("POST", "/cluster/look", { address: f.elements.address.value });
+    setTimeout(() => dialog(`Add ${found.address}`, h("div", { class: "form" },
+      h("p", { class: "wide" }, "Compare this fingerprint with the one on that server's own screen, or on its Servers page:"),
+      h("pre", { class: "wide" }, found.readable),
+      field("Its root password", h("input", { name: "password", type: "password", required: true, autocomplete: "off" }), true), code,
+      h("p", { class: "dim wide" }, "The password is used once and not stored. Administrators of one server become administrators of both.")),
+    async (g) => {
+      try { await api("POST", "/cluster/members", { address: found.address, fingerprint: found.fingerprint, password: g.elements.password.value, code: g.elements.code.value || undefined }); }
+      catch (err) { if (err.needCode) { code.hidden = false; g.elements.code.focus(); } throw err; }
+      toast("Server added");
+    }, "Fingerprint matches, add"));
+  }, "Look it up");
+}
+function serversPage() {
+  const s = S.servers;
+  if (!s) return [h("h1", {}, "Servers"), h("p", { class: "dim" }, "Loading")];
+  const members = s.cluster?.members || [], local = !S.node, mine = S.data.node;
+  const row = (m) => {
+    const n = m.me ? (local ? mine : null) : m.node, guests = m.me ? (local ? S.data.guests : null) : m.guests;
+    const running = guests?.filter((g) => g.status === "running").length;
+    return [h("a", { href: "#/dashboard", onclick: (e) => { e.preventDefault(); lookAt(m.id, "#/dashboard"); }, style: "white-space:nowrap" }, m.name), m.me ? h("span", { class: "ok" }, "This server") : m.online ? h("span", { class: "ok" }, "Online") : h("span", { class: "err", title: m.error || "" }, m.online === false ? "Not answering" : "Connecting"),
+      m.address || "–", n ? `${Math.round(n.cpu)}%` : "–", n ? `${bytes(n.memory_used)} of ${bytes(n.memory)}` : "–", n ? `${bytes(n.disk_used)} of ${bytes(n.disk)}` : "–", guests ? `${running} of ${guests.length} running` : "–",
+      can("admin") && !m.me && h("div", { class: "row" }, button("Address", "settings", () => dialog(`Address of ${m.name}`, h("div", { class: "form" }, field("Address", text("address", m.address), true)), (f) => api("PATCH", `/cluster/members/${m.id}`, { address: f.elements.address.value }))),
+        button("Remove", "trash", () => confirmBox(`Remove ${m.name} from the cluster?`, "It keeps running with all its guests, but is managed by itself again. The other servers must be online.", "Remove", async () => { const { told } = await api("DELETE", `/cluster/members/${m.id}`); toast(told ? "Removed" : "Removed. That server did not answer; choose Leave the cluster on it."); }), "bad"))];
+  };
+  const elsewhere = members.filter((m) => !m.me).flatMap((m) => (m.guests || []).map((g) => ({ ...g, node: m })));
+  return [h("div", { class: "row" }, h("h1", { class: "grow" }, "Servers"), can("admin") && button("Add a server", "plus", addServer, "main")),
+    members.length ? h("div", { class: "panel" }, table(["Server", "State", "Address", "CPU", "Memory", "Storage", "Guests", ""], members.map(row)))
+      : h("div", { class: "panel" }, h("p", {}, "This server stands alone. Add another RexerOS server to manage both from either dashboard and to move VMs and containers between them.")),
+    elsewhere.length > 0 && h("div", { class: "panel" }, h("h2", { style: "margin-bottom:8px" }, "On the other servers"),
+      table(["Name", "Server", "Type", "Address", "Status"], elsewhere.map((g) => [h("a", { href: "#/servers", onclick: (e) => { e.preventDefault(); lookAt(g.node.id, `#/${g.kind === "vm" ? "vms" : "containers"}/${g.id}`); } }, g.name), g.node.name, g.kind === "vm" ? "VM" : g.app ? "App" : "Container", g.ip || "–", status(g.status)]))),
+    h("div", { class: "panel" }, h("h2", {}, "Fingerprint of the server you signed in to"), h("pre", { style: "margin-top:8px" }, s.fingerprint),
+      h("p", { class: "dim", style: "margin-top:8px" }, "Compare it when you add this server to another one."),
+      members.length > 0 && can("admin") && h("div", { class: "row", style: "margin-top:10px" }, button("Leave the cluster", "logout", () => confirmBox("Leave the cluster?", "Only this server forgets the cluster. Use this when it was removed while it was off. Otherwise remove it from another server.", "Leave", async () => { await api("POST", "/cluster/leave", {}); lookAt(""); }), "bad")))];
+}
+const uploadISO = () => uploadFile("Upload image", "ISO file", ".iso,.img", (file) => `/isos/${encodeURIComponent(file.name.replace(/[^A-Za-z0-9._+-]/g, "-"))}`);
+function uploadFile(title, label, accept, path, then) {
   const pick = h("input", { type: "file", accept, required: true, name: "file" });
   const progress = h("p", { class: "dim" });
   dialog(title, h("div", { class: "form" }, h("label", { class: "wide" }, label, pick), progress), () => new Promise((done, fail) => {
     const file = pick.files[0], xhr = new XMLHttpRequest();
-    xhr.open("PUT", address(file));
+    xhr.open("PUT", address(path(file)));
     xhr.setRequestHeader("X-RexerOS", "1");
     xhr.upload.onprogress = (e) => { progress.textContent = `${Math.round(100 * e.loaded / e.total)}% sent`; };
     xhr.onload = () => { if (xhr.status < 300) { done(); then?.(JSON.parse(xhr.responseText)); return; } let m; try { m = JSON.parse(xhr.responseText).error; } catch { m = null; } fail(new Error(m || "The upload failed.")); };
@@ -605,7 +679,7 @@ async function vmDevices(g) {
 }
 
 // --- shell ---------------------------------------------------------------
-const PAGES = [["dashboard", "Dashboard", "layout-dashboard"], ["vms", "Virtual machines", "device-desktop"], ["containers", "Containers", "box"],
+const PAGES = [["dashboard", "Dashboard", "layout-dashboard"], ["servers", "Servers", "topology-star"], ["vms", "Virtual machines", "device-desktop"], ["containers", "Containers", "box"],
   ["apps", "App store", "apps"], ["storage", "Storage", "database"], ["backups", "Backups", "download"], ["network", "Network", "network"], ["firewall", "Firewall", "shield-check"], ["users", "Users", "user"], ["system", "System", "server-2"], ["settings", "Settings", "settings"]];
 const waiting = () => {
   const u = S.data.updates;
@@ -616,33 +690,42 @@ function render(force) {
   if (!S.data) return;
   const [name, id] = page();
   const current = PAGES.some(([p]) => p === name) ? name : "dashboard";
-  const content = { dashboard, vms: () => guestPage("vms", id), containers: () => guestPage("containers", id), apps: store, storage: storagePage, backups: backupsPage, network: networkPage, firewall: firewallPage, users: usersPage, system: systemPage, settings: settingsPage }[current]();
+  const content = { dashboard, servers: serversPage, vms: () => guestPage("vms", id), containers: () => guestPage("containers", id), apps: store, storage: storagePage, backups: backupsPage, network: networkPage, firewall: firewallPage, users: usersPage, system: systemPage, settings: settingsPage }[current]();
   const main = h("main", {}, content.flat(Infinity).filter(Boolean));
-  const key = current + (id || "") + main.outerHTML;
+  const key = S.node + current + (id || "") + main.outerHTML;
   if (!force && key === drawn && root.querySelector("main")) return;
   drawn = key;
   const focus = document.activeElement?.id, caret = document.activeElement?.selectionStart;
   if (!root.querySelector("main")) {
     root.replaceChildren(h("header", { class: "top" }, h("span", { class: "brand grow" }, h("img", { src: "/static/logo.svg", alt: "" }), h("span", {}, "Rexer", h("b", {}, "OS"))),
-      button(S.data.user, "user", account), button("Sign out", "logout", async () => { await api("POST", "/logout", {}).catch(() => {}); S.data = null; login(); })),
+      h("span", { id: "where" }), button(S.data.user, "user", account), button("Sign out", "logout", async () => { await api("POST", "/logout", {}).catch(() => {}); S.data = null; lookAt(""); login(); })),
     h("div", { class: "shell" }, h("nav", { "aria-label": "Main" }), main));
   } else root.querySelector("main").replaceWith(main);
+  const members = S.data.cluster?.members || [], now = members.find((m) => m.me)?.id;
+  const where = root.querySelector("#where"), sign = JSON.stringify(members.map((m) => [m.id, m.name, m.me, m.online]));
+  if (where.dataset.sign !== sign) {
+    where.dataset.sign = sign;
+    where.replaceChildren(...(members.length > 1 ? [select("server", members.map((m) => [m.id, `${m.name}${m.online === false ? " (not answering)" : ""}`]), now, { "aria-label": "Server", onchange: (e) => lookAt(e.target.value) })] : []));
+  }
   root.querySelector("nav").replaceChildren(...PAGES.filter(([p]) => p !== "users" || can("admin")).map(([p, label, ico]) => h("a", { href: `#/${p}`, "aria-current": p === current ? "page" : null }, icon(ico), label, p === "settings" && waiting() && h("span", { class: "badge", title: waiting() }, "Update"))));
   if (focus) { const el = document.getElementById(focus); el?.focus(); if (caret !== null && caret !== undefined) el?.setSelectionRange?.(caret, caret); }
 }
 let busy = false;
-async function refresh() {
-  if (busy) return;
+async function refresh(again) {
+  if (busy) { if (again) setTimeout(() => refresh(true), 100); return; }
   busy = true;
+  const node = S.node;
   try {
     const [name] = page();
     const [, id, tab] = page();
     const guest = (name === "vms" || name === "containers") && id && tab;
     const slot = guest && tab !== "backups" ? null : guest ? "backups" : name;
     const extra = guest && slot === null ? ["snapshots", "firewall"].includes(tab) && `/${name}/${id}/${tab}`
-      : { apps: "/apps", storage: "/storage", network: "/network", backups: "/backups", firewall: "/firewall", users: can("admin") && "/users", system: "/system", settings: "/system" }[slot];
+      : { servers: "/cluster", apps: "/apps", storage: "/storage", network: "/network", backups: "/backups", firewall: "/firewall", users: can("admin") && "/users", system: "/system", settings: "/system" }[slot];
     const [data, more] = await Promise.all([api("GET", "/overview"), extra ? api("GET", extra) : null]);
-    if (S.data && S.data.node.version !== data.node.version) return location.reload();
+    if (node !== S.node) return; // another server was chosen meanwhile
+    if (!node && S.data && S.version && S.version !== data.node.version) return location.reload();
+    if (!node) { S.version = data.node.version; S.home = data.cluster?.me || ""; sessionStorage.setItem("home", S.home); }
     S.data = data;
     if (more && slot) S[slot] = more;
     else if (more) S.tab[extra] = more;
@@ -652,7 +735,10 @@ async function refresh() {
       S.seen.set(t.id, t.state);
     }
     render();
-  } catch (err) { if (S.data) toast(err.message, true); } finally { busy = false; }
+  } catch (err) {
+    if (node && err.status === 502) { toast(err.message, true); setTimeout(() => lookAt(""), 0); }
+    else if (S.data) toast(err.message, true);
+  } finally { busy = false; }
 }
 function login() {
   closeConsole?.();

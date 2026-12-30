@@ -13,7 +13,7 @@ from aiohttp import web
 
 ROOT = pathlib.Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
-from rexeros import apps, firewall, passthrough, server, storage, updates, util  # noqa: E402
+from rexeros import apps, cluster, firewall, passthrough, server, storage, updates, util  # noqa: E402
 from rexeros.auth import Auth  # noqa: E402
 
 GB = 1 << 30
@@ -22,16 +22,17 @@ GB = 1 << 30
 def guest(number, kind, name, status="running", **extra):
     return {"id": number, "kind": kind, "name": name, "status": status, "os": "linux", "role": "user", "cores": 2,
             "memory": 4 * GB, "autostart": True, "iso": None, "firmware": "bios", "bridge": "vmbr0",
-            "mac": f"52:54:00:00:00:{number % 256:02x}", "cpu": 7.0, "memory_used": int(1.4 * GB), "disk_size": 40 * GB, "pci": [],
+            "mac": f"52:54:00:00:00:{number % 256:02x}", "cpu": 7.0, "memory_used": int(1.4 * GB), "disk_size": 40 * GB, "pci": [], "cpu_type": "host",
             "disk_used": 9 * GB, "ip": f"192.168.1.{number % 250}" if status == "running" else None, **extra}
 
 
 VMS = [guest(100, "vm", "windows-11", os="windows", firmware="uefi", cores=4, memory=8 * GB, memory_used=5 * GB,
              disk_size=100 * GB, disk_used=46 * GB, cpu=12.0, pci=["0000:01:00.0", "0000:01:00.1"]),
-       guest(101, "vm", "ubuntu-server"), guest(103, "vm", "debian-test", "stopped", cpu=0, memory_used=0),
-       guest(900, "vm", "docker-apps", role="apps", cpu=31.0)]
+       guest(101, "vm", "ubuntu-server"), guest(103, "vm", "debian-test", "stopped", cpu=0, memory_used=0)]
 CTS = [guest(200, "container", "web-proxy", memory=GB // 2, memory_used=GB // 9, cores=1),
-       guest(201, "container", "test-db", "stopped", memory=GB, cpu=0, memory_used=0)]
+       guest(201, "container", "test-db", "stopped", memory=GB, cpu=0, memory_used=0),
+       guest(202, "container", "home-assistant", app="home-assistant"),
+       guest(203, "container", "pihole", "stopped", app="pihole", cpu=0, memory_used=0)]
 
 
 class Guests:
@@ -62,7 +63,7 @@ class PreviewSystem:
 
     def info(self):
         return {"hostname": "rexer-01", "version": (ROOT / "VERSION").read_text().strip(), "kernel": "6.12-amd64",
-                "cpu_model": "Sample processor", "cores": 16, "cpu": 23.0, "load": 1.2, "memory": 32 * GB,
+                "cpu_model": "Sample processor", "cpu_id": "sample", "cores": 16, "cpu": 23.0, "load": 1.2, "memory": 32 * GB,
                 "memory_used": 18 * GB, "disk": 2000 * GB, "disk_used": 800 * GB, "uptime": 273600, "kvm": True,
                 "time": time.time()}
 
@@ -75,12 +76,14 @@ class PreviewSystem:
 
 
 class PreviewApps(apps.Apps):
-    async def overview(self, secrets_too=True):
-        data = await super().overview(secrets_too)
-        data["error"] = None
-        data["installed"] = [{**self.catalog[i], "id": i, "state": s, "port": 1, "env": {"ADMIN_PASSWORD": "sample"},
+    def base_due(self, now=None):
+        return False
+
+    async def overview(self, guests, secrets_too=True):
+        data = await super().overview([], secrets_too)
+        data["installed"] = [{**self.catalog[i], "id": str(n), "app": i, "guest": i, "state": s, "port": 1, "env": {"ADMIN_PASSWORD": "sample"},
                               "url": f"http://192.168.1.150:{self.catalog[i]['settings'][0]['default']}"}
-                             for i, s in (("home-assistant", "running"), ("pihole", "stopped"))]
+                             for n, i, s in ((202, "home-assistant", "running"), (203, "pihole", "stopped"))]
         return data
 
 
@@ -104,6 +107,24 @@ class PreviewStorages(storage.Storages):
 
 class PreviewFirewall(firewall.Firewall):
     async def sync(self, _guests):
+        pass
+
+
+class PreviewCluster(cluster.Cluster):
+    def __init__(self):
+        super().__init__("rexer-01", f"{TEMP}/cluster.json")
+        node = {"cpu": 9.0, "cores": 8, "memory": 16 * GB, "memory_used": 5 * GB, "disk": 1000 * GB, "disk_used": 120 * GB, "uptime": 90000}
+        self.data = {"me": "aaaaaaaa", "secret": "0" * 64, "rev": 1, "members": {
+            n: {"name": name, "address": a, "fingerprint": "0" * 64}
+            for n, name, a in (("aaaaaaaa", "rexer-01", "192.168.1.50"), ("bbbbbbbb", "rexer-02", "192.168.1.51"), ("cccccccc", "rexer-03", "192.168.1.52"))}}
+        self.status = {"bbbbbbbb": {"name": "rexer-02", "online": True, "version": "0.4.0", "node": node, "storages": ["local", "tank"], "cpu_id": "sample",
+                                    "guests": [guest(100, "vm", "mail-server"), guest(102, "container", "jellyfin", app="jellyfin")]},
+                       "cccccccc": {"name": "rexer-03", "online": False, "error": "rexer-03 is not answering.", "guests": []}}
+
+    def fingerprint(self):
+        return "3dfa0c1b" * 8
+
+    async def poll(self):
         pass
 
 
@@ -144,12 +165,12 @@ done = util.Task("Create container web-proxy")
 done.state = "ok"
 done.say("Container is ready")
 tasks.items.append(done)
-state = server.State(vms, Guests(CTS), PreviewSystem(), PreviewApps(vms, str(ROOT / "catalog")),
+state = server.State(vms, Guests(CTS), PreviewSystem(), PreviewApps(None, vms, str(ROOT / "catalog")),
                      Auth(check=lambda _user, password: password == "preview", path=f"{TEMP}/users.json"), tasks,
                      PreviewStorages(f"{TEMP}/storage.json"), PreviewFirewall(f"{TEMP}/firewall.json"), f"{TEMP}/jobs.json",
-                     PreviewUpdates("0.3.1", f"{TEMP}/updates.json", f"{TEMP}/update", f"{TEMP}/token"), PreviewPassthrough(f"{TEMP}/vfio"))
+                     PreviewUpdates("0.4.0", f"{TEMP}/updates.json", f"{TEMP}/update", f"{TEMP}/token"), PreviewPassthrough(f"{TEMP}/vfio"), PreviewCluster())
 state.updates.data.update(checked=time.time() - 4000, packages=["libssl3", "openssl", "linux-image-amd64"],
-                          latest={"version": "0.3.2", "notes": "Sample notes", "size": 1, "url": ""})
+                          latest={"version": "0.4.1", "notes": "Sample notes", "size": 1, "url": ""})
 rule = {"protocol": "tcp", "ports": "443", "source": "", "note": "Website"}
 state.firewall.data["guests"]["101"] = {"enabled": True, "rules": [rule, {**rule, "ports": "22", "source": "192.168.1.0/24", "note": "SSH"}]}
 state.backups.jobs = [{"id": "a1", "guests": "all", "time": "02:00", "days": [0, 1, 2, 3, 4, 5, 6], "storage": "tank", "keep": 7,

@@ -1,4 +1,5 @@
 """Facts about the server itself."""
+import hashlib
 import json
 import os
 import platform
@@ -31,16 +32,18 @@ class System:
                 mem[key] = int(value.split()[0]) * 1024
         with open("/proc/uptime", encoding="ascii") as handle:
             uptime = float(handle.read().split()[0])
-        model = ""
+        model = flags = ""
         with open("/proc/cpuinfo", encoding="utf-8") as handle:
             for line in handle:
                 if line.startswith("model name"):
                     model = line.split(":", 1)[1].strip()
+                elif line.startswith("flags"):
+                    flags = " ".join(sorted(line.split(":", 1)[1].split()))
                     break
         disk = shutil.disk_usage(DATA_DIR)
         return {
             "hostname": socket.gethostname(), "version": self.version, "kernel": platform.release(),
-            "cpu_model": model, "cores": os.cpu_count(), "cpu": self._percent, "load": os.getloadavg()[0],
+            "cpu_model": model, "cpu_id": hashlib.sha256(f"{model} {flags}".encode()).hexdigest()[:16], "cores": os.cpu_count(), "cpu": self._percent, "load": os.getloadavg()[0],
             "memory": mem["MemTotal"], "memory_used": mem["MemTotal"] - mem["MemAvailable"],
             "disk": disk.used + disk.free, "disk_used": disk.used,
             "uptime": uptime, "kvm": os.path.exists("/dev/kvm"), "time": time.time(),

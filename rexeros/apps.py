@@ -1,29 +1,61 @@
-"""App store. Docker apps run inside one dedicated VM, away from the host.
+"""App store. Every app runs in a Debian container of its own, with Docker inside.
 
-The host keeps the source of truth (compose file, settings and generated secrets)
-and drives Docker in the VM over SSH with a key made for that purpose.
+A ready-made Debian system with Docker (the base) is prepared in the background and copied for each
+app. What the server knows about an app is kept beside its container, in app.json, so snapshots,
+backups and moves to another server take the whole app along.
 """
 import asyncio
-import hashlib
 import json
 import os
 import re
 import secrets
 import shlex
 import shutil
+import time
 
-import aiohttp
+from .containers import LXC, build_config, make_from_image, new_mac
+from .oldapps import PULL, OldApps
+from .util import ApiError, DATA_DIR, check_int, clean_text, pipe, run, save_json
 
-from .util import ApiError, CONF_DIR, DATA_DIR, check_int, run
-from .vms import IMAGES
-
-VMID = 900
-ROOT = f"{DATA_DIR}/apps"
-CACHE = f"{DATA_DIR}/cache"
-KEYS = f"{CONF_DIR}/apps-vm"
-CLOUD = "https://cloud.debian.org/images/cloud/trixie/latest"
-CLOUD_IMAGE = "debian-13-genericcloud-amd64.qcow2"
+BASE = f"{DATA_DIR}/cache/app-base.tar.zst"
+BASE_NAME = "app-base"
+BASE_AGE = 30 * 86400
 ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,40}")
+ATTACH = ("--clear-env", "-v", "HOME=/root", "-v", "LC_ALL=C.UTF-8", "-v", "DEBIAN_FRONTEND=noninteractive",
+          "-v", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "--", "/bin/sh", "-c")
+
+# Runs once, inside the base.
+PREPARE = r"""set -e
+for i in $(seq 60); do getent hosts deb.debian.org >/dev/null && break; sleep 1; done
+apt-get update -q
+apt-get -y -q upgrade
+apt-get install -y -q --no-install-recommends docker.io docker-cli docker-compose openssl ca-certificates
+mkdir -p /opt/apps /etc/docker /etc/systemd/resolved.conf.d
+echo '{"log-driver": "local"}' >/etc/docker/daemon.json
+# Frees port 53 for apps such as Pi-hole.
+printf '[Resolve]\nDNSStubListener=no\n' >/etc/systemd/resolved.conf.d/rexeros.conf
+if [ -d /run/systemd/resolve ]; then ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf; fi
+# Starts the app with its container, whatever its compose file says about restarts.
+cat >/etc/systemd/system/rexeros-app.service <<'UNIT'
+[Unit]
+Description=The app in this container
+After=docker.service network-online.target
+Wants=network-online.target
+Requires=docker.service
+ConditionPathExistsGlob=/opt/apps/*/.ready
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'cd "$(dirname /opt/apps/*/.ready)" && docker-compose up -d'
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl enable rexeros-app.service
+systemctl mask sys-kernel-config.mount sys-kernel-debug.mount
+docker info >/dev/null
+apt-get clean
+rm -rf /var/lib/apt/lists/*
+"""
 
 
 def load_catalog(folder):
@@ -63,255 +95,150 @@ def env_text(env):
     return "".join(f"{key}={value}\n" for key, value in env.items())
 
 
-def cloud_config(public_key, host_private, host_public):
-    """cloud-init user data. JSON is valid YAML, which avoids quoting mistakes."""
-    return "#cloud-config\n" + json.dumps({
-        "hostname": "docker-apps", "disable_root": False, "ssh_pwauth": False,
-        "ssh_deletekeys": True,
-        "ssh_keys": {"ed25519_private": host_private, "ed25519_public": host_public},
-        "users": [{"name": "root", "lock_passwd": True, "ssh_authorized_keys": [public_key]}],
-        "write_files": [
-            # Frees port 53 for apps such as Pi-hole.
-            {"path": "/etc/systemd/resolved.conf.d/rexeros.conf",
-             "content": "[Resolve]\nDNSStubListener=no\n"},
-            {"path": "/etc/docker/daemon.json",
-             "content": json.dumps({"log-driver": "local"})},
-        ],
-        "package_update": True,
-        "packages": ["qemu-guest-agent", "docker.io", "docker-cli", "docker-compose", "openssl"],
-        "runcmd": [
-            "ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf",
-            "systemctl restart systemd-resolved || true",
-            "systemctl enable --now qemu-guest-agent || true",
-            "systemctl enable --now docker",
-            "mkdir -p /opt/apps",
-        ],
-    }, indent=1)
-
-
-# Registries sometimes refuse a download for a moment, so try three times.
-PULL = ("for try in 1 2 3; do docker-compose --progress quiet pull && break; "
-        "[ $try = 3 ] && exit 1; sleep 10; done")
+def app_state(guest, found):
+    """One word for an app: from its container, and the states of the Docker containers in it."""
+    if guest["status"] != "running":
+        return "stopped"
+    if found is None:
+        return "unknown"
+    good = [s in ("running", "exited 0") for s in found]
+    return "running" if found and all(good) else "partial" if any(good) else "stopped"
 
 
 class Apps:
-    def __init__(self, vms, catalog):
-        self.vms = vms
+    def __init__(self, containers, vms, catalog):
+        self.containers = containers
+        self.old = OldApps(vms)
         self.catalog = load_catalog(catalog)
-        self.lock = asyncio.Lock()
-        self.busy = False
-        self._ready = False
+        self._base = asyncio.Lock()
+        self._again, self._tries = 0, 0
+        self._states = {}
 
-    # --- the VM ---------------------------------------------------------
-    async def vm(self):
-        return next((v for v in await self.vms.list() if v["id"] == VMID), None)
-
+    # --- the base -------------------------------------------------------
     @staticmethod
-    def parse_setup(body):
-        return {"cores": check_int(body, "cores", 1, 128, 2),
-                "memory": check_int(body, "memory", 1024, 1048576, 2048),
-                "disk": check_int(body, "disk", 10, 65536, 40)}
+    def base_ready():
+        return os.path.exists(BASE)
 
-    async def setup(self, task, spec):
-        async with self.lock:
-            self.busy = True
-            try:
-                if await self.vm():
-                    raise ApiError("The apps VM already exists.")
-                base = await self._cloud_image(task)
-                os.makedirs(KEYS, mode=0o700, exist_ok=True)
-                for name in ("client", "host"):
-                    if not os.path.exists(f"{KEYS}/{name}"):
-                        await run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"rexeros-{name}",
-                                  "-f", f"{KEYS}/{name}")
-                texts = {}
-                for name in ("client.pub", "host", "host.pub"):
-                    with open(f"{KEYS}/{name}", encoding="ascii") as handle:
-                        texts[name] = handle.read()
-                with open(f"{KEYS}/known_hosts", "w", encoding="ascii") as handle:
-                    handle.write("docker-apps " + texts["host.pub"])
+    def base_due(self, now=None):
+        """Is it time to prepare the base in the background? After a failure, wait longer each time."""
+        now = now or time.time()
+        if self._base.locked() or now < self._again:
+            return False
+        return not os.path.exists(BASE) or now - os.path.getmtime(BASE) > BASE_AGE
 
-                task.say("Preparing the disk")
-                disk, seed = f"{IMAGES}/{VMID}.qcow2", f"{IMAGES}/{VMID}-seed.iso"
-                work = f"/run/rexeros/seed-{VMID}"
-                os.makedirs(work, mode=0o700, exist_ok=True)
-                try:
-                    with open(f"{work}/user-data", "w", encoding="utf-8") as handle:
-                        handle.write(cloud_config(texts["client.pub"].strip(), texts["host"],
-                                                  texts["host.pub"].strip()))
-                    with open(f"{work}/meta-data", "w", encoding="utf-8") as handle:
-                        handle.write(f"instance-id: rexeros-{secrets.token_hex(4)}\n")
-                    await run("genisoimage", "-quiet", "-V", "cidata", "-J", "-r", "-o", seed,
-                              f"{work}/user-data", f"{work}/meta-data")
-                    os.chmod(seed, 0o600)  # holds the VM's SSH host key
-                finally:
-                    shutil.rmtree(work, ignore_errors=True)
-                await run("qemu-img", "convert", "-O", "qcow2", base, disk, timeout=900)
-                await run("qemu-img", "resize", "-q", disk, f"{spec['disk']}G")
-                await self.vms.create(VMID, {
-                    "storage": "local", "name": "docker-apps", "os": "linux", "role": "apps", "firmware": "bios",
-                    "seed_path": seed, "autostart": True, "start": True, **spec}, disk_ready=True)
-                task.say("Starting the VM and installing Docker. This takes a few minutes.")
-                await self._wait_ready(task)
-                task.say("The app store is ready")
-            finally:
-                self.busy = False
+    async def prepare_base(self, task):
+        async with self._base:
+            self._again = time.time() + min(6 * 3600, 300 * 4 ** self._tries)
+            self._tries += 1
+            await self._make_base(task)
+            self._tries = 0
 
-    async def _cloud_image(self, task):
-        os.makedirs(CACHE, exist_ok=True)
-        path = f"{CACHE}/{CLOUD_IMAGE}"
+    async def _ensure_base(self, task):
+        if self._base.locked():
+            task.say("Waiting until the app store has prepared its Debian system")
+        async with self._base:
+            if not os.path.exists(BASE):
+                await self._make_base(task)
+
+    async def _make_base(self, task):
+        """Debian with Docker, packed into one file."""
+        folder, unit, conf = f"{LXC}/{BASE_NAME}", f"lxc@{BASE_NAME}.service", "/run/rexeros/app-base.conf"
+        os.makedirs(os.path.dirname(BASE), exist_ok=True)
+        await self._drop_base(folder, unit)
+        with open(conf, "w", encoding="utf-8") as handle:
+            handle.write(build_config("base", BASE_NAME, os.cpu_count() or 1, 2048, new_mac()))
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3600, sock_read=60)) as http:
-                async with http.get(f"{CLOUD}/SHA512SUMS") as reply:
-                    reply.raise_for_status()
-                    sums = dict(reversed(line.split()) for line in (await reply.text()).splitlines() if line)
-                want = sums[CLOUD_IMAGE]
-                if os.path.exists(path) and await asyncio.to_thread(self._sha512, path) == want:
-                    return path
-                task.say("Downloading the Debian cloud image")
-                digest = hashlib.sha512()
-                async with http.get(f"{CLOUD}/{CLOUD_IMAGE}") as reply:
-                    reply.raise_for_status()
-                    size, done = reply.content_length or 0, 0
-                    with open(path + ".part", "wb") as handle:
-                        async for chunk in reply.content.iter_chunked(1 << 20):
-                            handle.write(chunk)
-                            digest.update(chunk)
-                            done += len(chunk)
-                            task.progress = round(100 * done / size) if size else None
-        except (aiohttp.ClientError, asyncio.TimeoutError, KeyError) as err:
-            raise ApiError(f"Could not download the Debian image: {err!r}", 502) from None
-        task.progress = None
-        if digest.hexdigest() != want:
-            os.unlink(path + ".part")
-            raise ApiError("The downloaded Debian image failed its checksum, so it was discarded.", 502)
-        os.replace(path + ".part", path)
-        return path
+            task.say("Downloading Debian")
+            await make_from_image(BASE_NAME, conf, "debian", "trixie")
+            os.chmod(folder, 0o711)
+            await run("systemctl", "start", unit)
+            await self._started(BASE_NAME)
+            task.say("Installing Docker in it")
+            await self.inside(BASE_NAME, PREPARE, timeout=1800)
+            await run("systemctl", "stop", unit, timeout=120)
+            # Every copy must get an identity of its own, or they would all be given the same address.
+            for name in ("etc/machine-id", "var/lib/dbus/machine-id"):
+                path = f"{folder}/rootfs/{name}"
+                if os.path.isfile(path) and not os.path.islink(path):
+                    os.truncate(path, 0)
+            task.say("Packing")
+            await self.containers.pack(folder, BASE)
+            task.say("The app store is ready")
+        finally:
+            if os.path.exists(conf):
+                os.unlink(conf)
+            await self._drop_base(folder, unit)
 
     @staticmethod
-    def _sha512(path):
-        with open(path, "rb") as handle:
-            return hashlib.file_digest(handle, "sha512").hexdigest()
+    async def _drop_base(folder, unit):
+        if os.path.isdir(folder):
+            await run("systemctl", "stop", unit, check=False, timeout=120)
+            await run("lxc-destroy", "-f", "-n", BASE_NAME, check=False, timeout=300)
+            await asyncio.to_thread(shutil.rmtree, folder, True)
+        await run("systemctl", "reset-failed", unit, check=False)
 
-    async def _wait_ready(self, task):
-        for _ in range(180):
-            try:
-                await self.ssh("true", timeout=15)
-                break
-            except ApiError:
-                await asyncio.sleep(5)
-        else:
-            raise ApiError("The apps VM did not come online. Check that the network gives out "
-                           "addresses by DHCP. To try again, delete the docker-apps VM and set up "
-                           "the app store once more.", 504)
-        task.say("The VM is online, installing Docker")
-        await self.ssh("cloud-init status --wait >/dev/null; docker version >/dev/null && "
-                       "docker-compose version", timeout=1800)
-        self._ready = True
-
-    async def ssh(self, command, stdin=None, timeout=60):
-        vm = await self.vm()
-        if not vm or vm["status"] != "running":
-            raise ApiError("The apps VM is not running.", 409)
-        if not vm["ip"]:
-            raise ApiError("The apps VM has no network address yet.", 409)
-        _, out = await run(
-            "ssh", "-i", f"{KEYS}/client", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-            "-o", f"UserKnownHostsFile={KEYS}/known_hosts", "-o", "StrictHostKeyChecking=yes",
-            "-o", "HostKeyAlias=docker-apps", "-o", "ControlMaster=auto", "-o", "ControlPersist=60",
-            "-o", "ControlPath=/run/rexeros/ssh-%C", "-o", "LogLevel=ERROR",
-            f"root@{vm['ip']}", command, stdin=stdin, timeout=timeout)
+    # --- what is installed ----------------------------------------------
+    @staticmethod
+    async def inside(ctid, command, stdin=None, timeout=60):
+        _, out = await run("lxc-attach", "-n", str(ctid), *ATTACH, command, stdin=stdin, timeout=timeout)
         return out
 
-    # --- apps -----------------------------------------------------------
-    def installed(self):
-        found = {}
-        for name in sorted(os.listdir(ROOT)) if os.path.isdir(ROOT) else []:
-            path = f"{ROOT}/{name}/meta.json"
-            if os.path.isfile(path):
-                with open(path, encoding="utf-8") as handle:
-                    found[name] = json.load(handle)
+    def meta(self, number):
+        if not str(number).isdigit():
+            raise ApiError("That app is not installed.", 404)
+        try:
+            with open(f"{LXC}/{int(number)}/app.json", encoding="utf-8") as handle:
+                return json.load(handle)
+        except FileNotFoundError:
+            raise ApiError("That app is not installed.", 404) from None
+
+    async def _look(self, guest, limit):
+        """States of the Docker containers of one app, asked at most every five seconds."""
+        if guest["status"] != "running":
+            self._states.pop(guest["id"], None)
+            return None
+        known = self._states.get(guest["id"])
+        if known and time.monotonic() - known[0] < 5:
+            return known[1]
+        async with limit:
+            try:
+                out = await self.inside(guest["id"], "docker ps -a --format '{{.State}}|{{.Status}}'", timeout=20)
+                found = []
+                for line in out.splitlines():
+                    state, bar, text = line.partition("|")
+                    if bar:  # a helper that did its work and ended well is fine
+                        found.append("exited 0" if text.startswith("Exited (0)") else state)
+            except ApiError:
+                found = None
+        self._states[guest["id"]] = (time.monotonic(), found)
         return found
 
-    async def overview(self, secrets_too=True):
-        vm, installed = await self.vm(), self.installed()
-        states = {}
-        error = None
-        if vm and vm["status"] == "running" and not self.busy:
-            try:
-                out = await self.ssh("docker ps -a --format '{{json .}}'", timeout=20)
-                self._ready = True
-                for line in out.splitlines():
-                    if line.startswith("{"):
-                        item = json.loads(line)
-                        labels = dict(p.split("=", 1) for p in item["Labels"].split(",") if "=" in p)
-                        states.setdefault(labels.get("com.docker.compose.project"), []).append(item["State"])
-            except ApiError as err:
-                error = err.message
+    async def overview(self, guests, secrets_too=True):
+        mine = [g for g in guests if g.get("app")]
+        limit = asyncio.Semaphore(4)
+        states = await asyncio.gather(*(self._look(g, limit) for g in mine))
         result = []
-        for name, meta in installed.items():
-            found = states.get(name, [])
-            state = ("unknown" if error or not vm or vm["status"] != "running" else
-                     "running" if found and all(s == "running" for s in found) else
-                     "partial" if "running" in found else "stopped")
-            url = None
-            if vm and vm["ip"] and meta.get("port"):
-                url = f"{meta.get('scheme', 'http')}://{vm['ip']}:{meta['port']}{meta.get('path', '')}"
-            result.append({**meta, "id": name, "state": state, "url": url,
-                           "env": meta["env"] if secrets_too else {}})
-        return {
-            "vm": vm, "busy": self.busy, "error": error, "installed": result,
-            "catalog": [{k: a.get(k) for k in ("id", "name", "description", "category", "icon",
-                                               "settings", "note", "memory")}
-                        for a in self.catalog.values()],
-        }
+        for guest, found in zip(mine, states):
+            try:
+                meta = self.meta(guest["id"])
+            except ApiError:
+                continue  # deleted just now
+            url = (f"{meta.get('scheme', 'http')}://{guest['ip']}:{meta['port']}{meta.get('path', '')}"
+                   if guest["ip"] and meta.get("port") else None)
+            result.append({**meta, "id": str(guest["id"]), "guest": guest["name"], "url": url,
+                           "state": app_state(guest, found), "env": meta["env"] if secrets_too else {}})
+        vm = await self.old.vm() if self.old.installed() else None
+        return {"ready": self.base_ready(), "installed": result + await self.old.list(secrets_too),
+                "vm": vm and {"id": vm["id"], "status": vm["status"]},
+                "catalog": [{k: a.get(k) for k in ("id", "name", "description", "category", "icon", "settings", "note",
+                                                   "memory")} for a in self.catalog.values()]}
 
-    async def deploy(self, task, app, env):
-        async with self.lock:
-            await self._deploy(task, app, env)
-
-    async def _deploy(self, task, app, env):
-        name = app["id"]
-        for other, meta in self.installed().items():
-            if other != name and set(meta.get("ports", [])) & self._ports(app, env):
-                raise ApiError(f"{meta['name']} already uses that port. Choose another one.")
-        quoted = shlex.quote(f"/opt/apps/{name}")
-        await self.ssh(f"mkdir -p {quoted} && chmod 700 {quoted}")
-        await self.ssh(f"cat > {quoted}/compose.yaml", stdin=app["compose"])
-        await self.ssh(f"umask 077; cat > {quoted}/.env", stdin=env_text(env))
-        if app.get("tls"):
-            # Some apps only work over HTTPS, so give them a certificate of their own.
-            await self.ssh(f"cd {quoted} && mkdir -p tls && [ -s tls/key.pem ] || openssl req -x509 -newkey "
-                           "rsa:2048 -nodes -days 3650 -subj /CN=docker-apps -keyout "
-                           f"{quoted}/tls/key.pem -out {quoted}/tls/cert.pem 2>/dev/null")
-        # Saved before starting, so a failed start can still be seen and removed.
-        folder = f"{ROOT}/{name}"
-        os.makedirs(folder, mode=0o700, exist_ok=True)
-        port = env.get(app.get("port_setting", ""))
-        meta = {"name": app["name"], "icon": app.get("icon", "box"), "custom": bool(app.get("custom")),
-                "port": int(port) if port else None, "scheme": app.get("scheme", "http"),
-                "path": app.get("path", ""), "note": app.get("note"), "env": env,
-                "ports": sorted(self._ports(app, env))}
-        with open(f"{folder}/compose.yaml", "w", encoding="utf-8") as handle:
-            handle.write(app["compose"])
-        with open(f"{folder}/meta.json", "w", encoding="utf-8") as handle:
-            json.dump(meta, handle, indent=1)
-        task.say(f"Downloading and starting {app['name']}")
-        out = await self.ssh(f"cd {quoted} && {{ {PULL}; }} && "
-                             "docker-compose --progress plain up -d --remove-orphans", timeout=3600)
-        task.say(out.strip()[-800:])
-        task.say(f"{app['name']} is running")
-
-    @staticmethod
-    def _ports(app, env):
-        return {int(env[s["key"]]) for s in app.get("settings", []) if s["type"] == "port"}
-
+    # --- installing -----------------------------------------------------
     def prepare(self, app_id, body):
         app = self.catalog.get(app_id)
         if not app:
             raise ApiError("That app is not in the store.", 404)
-        old = self.installed().get(app_id, {}).get("env")
-        return app, make_env(app, body, old)
+        return app, make_env(app, body)
 
     def prepare_custom(self, body):
         name, compose = str(body.get("name", "")), body.get("compose")
@@ -326,36 +253,123 @@ class Apps:
                "settings": [{"key": "WEB_PORT", "type": "port", "label": "Web port"}] if port else []}
         return app, {"WEB_PORT": str(port)} if port else {}
 
-    async def action(self, task, name, action):
-        if name not in self.installed():
-            raise ApiError("That app is not installed.", 404)
-        commands = {
-            "start": "docker-compose up -d", "stop": "docker-compose stop",
-            "restart": "docker-compose restart",
-            "update": f"{{ {PULL}; }} && docker-compose up -d --remove-orphans && docker image prune -f",
-        }
-        if action not in commands:
+    @staticmethod
+    def describe(app, env):
+        port = env.get(app.get("port_setting", ""))
+        return {"app": app["id"], "name": app["name"], "icon": app.get("icon", "box"), "custom": bool(app.get("custom")),
+                "port": int(port) if port else None, "scheme": app.get("scheme", "http"), "path": app.get("path", ""),
+                "note": app.get("note"), "env": env}
+
+    async def deploy(self, task, number, app, env):
+        await self._container(task, number, app["id"], self.describe(app, env), app.get("memory"))
+        await self._install(task, number, app, env)
+
+    async def _container(self, task, number, name, meta, memory=None):
+        """A new, running copy of the base."""
+        await self._ensure_base(task)
+        if shutil.disk_usage(LXC).free < 4 << 30:
+            raise ApiError("At least 4 GB of free space is needed on the system disk.", 507)
+        task.say("Making a Debian container for it")
+        await self.containers.import_(BASE, number, True, name=name)
+        save_json(f"{LXC}/{int(number)}/app.json", meta)
+        # A limit, not a reservation: memory that an app does not use stays free for others.
+        await self.containers.update(number, {"cores": min(4, os.cpu_count() or 1), "memory": max(2048, memory or 0),
+                                              "autostart": True})
+        await self.containers.action(number, "start")
+        await self._online(number)
+
+    @staticmethod
+    async def _started(name):
+        """systemd is content as soon as LXC has begun; commands inside work a moment later."""
+        await run("lxc-wait", "-n", str(name), "-s", "RUNNING", "-t", "60", timeout=70)
+
+    async def _online(self, number):
+        await self._started(number)
+        await self.inside(number, "for i in $(seq 90); do docker info >/dev/null 2>&1 && ip -4 route get 1.1.1.1 "
+                                  ">/dev/null 2>&1 && exit 0; sleep 1; done; echo 'The container got no network address. "
+                                  "Check that your network gives out addresses (DHCP).'; exit 1", timeout=120)
+
+    async def _install(self, task, number, app, env):
+        folder = shlex.quote(f"/opt/apps/{app['id']}")
+        await self.inside(number, f"mkdir -p {folder} && chmod 700 {folder}")
+        await self.inside(number, f"cat > {folder}/compose.yaml", stdin=app["compose"])
+        await self.inside(number, f"umask 077; cat > {folder}/.env", stdin=env_text(env))
+        if app.get("tls"):  # some apps only work over HTTPS, so give them a certificate of their own
+            await self.inside(number, f"cd {folder} && mkdir -p tls && [ -s tls/key.pem ] || openssl req -x509 -newkey "
+                                      f"rsa:2048 -nodes -days 3650 -subj /CN={app['id']} -keyout {folder}/tls/key.pem "
+                                      f"-out {folder}/tls/cert.pem 2>/dev/null")
+        task.say(f"Downloading and starting {app['name']}")
+        await self.inside(number, f"cd {folder} && touch .ready && {{ {PULL}; }} && "
+                                  "docker-compose --progress plain up -d --remove-orphans", timeout=3600)
+        self._states.pop(number, None)
+        task.say(f"{app['name']} is running")
+
+    # --- looking after an installed app -----------------------------------
+    async def action(self, task, number, action):
+        self.meta(number)
+        number = int(number)
+        guest = next(g for g in await self.containers.list() if g["id"] == number)
+        if action not in ("start", "stop", "restart", "update"):
             raise ApiError("Unknown action.")
-        async with self.lock:
-            out = await self.ssh(f"cd /opt/apps/{shlex.quote(name)} && {commands[action]}", timeout=3600)
-        task.say(out.strip()[-800:])
+        if action == "stop":
+            await self.containers.action(number, "shutdown")
+            return
+        if action == "restart" and guest["status"] == "running":
+            await self.containers.action(number, "reboot")
+        elif guest["status"] != "running":
+            await self.containers.action(number, "start")
+        await self._online(number)
+        go = 'cd "$(dirname /opt/apps/*/compose.yaml)" && '
+        if action == "update":
+            task.say("Updating Debian in the container")
+            await self.inside(number, "apt-get update -q && apt-get -y -q -o Dpkg::Options::=--force-confold upgrade && "
+                                      "apt-get clean", timeout=1800)
+            await self._online(number)
+            task.say("Updating the app")
+            out = await self.inside(number, f"systemctl start rexeros-app.service; {go} {{ {PULL}; }} && docker-compose up -d --remove-orphans && "
+                                            "docker image prune -f", timeout=3600)
+        else:
+            # The container starts the app by itself; this waits until it has.
+            out = await self.inside(number, f"{go} touch .ready && systemctl start rexeros-app.service", timeout=600)
+        self._states.pop(number, None)
+        task.say(clean_text(out).strip()[-800:])
 
-    async def remove(self, task, name, delete_data):
-        if name not in self.installed():
-            raise ApiError("That app is not installed.", 404)
-        quoted = f"/opt/apps/{shlex.quote(name)}"
-        volumes = " -v" if delete_data else ""
-        async with self.lock:
-            await self.ssh(f"if [ -d {quoted} ]; then cd {quoted} && docker-compose down{volumes} "
-                           f"--remove-orphans; fi", timeout=600)
-            if delete_data:
-                await self.ssh(f"rm -rf {quoted}", timeout=600)
-            shutil.rmtree(f"{ROOT}/{name}")
-        task.say("Removed, including its data" if delete_data else "Removed. Its data is still in the apps VM.")
+    async def remove(self, number):
+        self.meta(number)
+        guest = next((g for g in await self.containers.list() if g["id"] == int(number)), None)
+        if guest and guest["status"] != "stopped":
+            await self.containers.action(int(number), "stop")
+        await self.containers.delete(int(number))
 
-    async def logs(self, name):
-        if name not in self.installed():
-            raise ApiError("That app is not installed.", 404)
-        text = await self.ssh(
-            f"cd /opt/apps/{shlex.quote(name)} && docker-compose logs --no-color --tail 200", timeout=60)
-        return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
+    async def logs(self, number):
+        self.meta(number)
+        return clean_text(await self.inside(
+            number, 'cd "$(dirname /opt/apps/*/compose.yaml)" && docker-compose logs --no-color --tail 200'))
+
+    # --- from the old apps VM into a container ------------------------------
+    async def move_old(self, task, number, name):
+        old = self.old.get(name)
+        meta = {**{k: old.get(k) for k in ("name", "icon", "custom", "port", "scheme", "path", "note", "env")}, "app": name}
+        if name in self.catalog:
+            meta["note"] = self.catalog[name].get("note")
+        await self._container(task, number, name, meta, self.catalog.get(name, {}).get("memory"))
+        folder = shlex.quote(f"/opt/apps/{name}")
+        task.say("Stopping the app in the old VM")
+        await self.old.ssh(f"cd {folder} && docker-compose stop", timeout=300)
+        try:
+            volumes = await self.old.volumes(name)
+            for volume in volumes:  # labelled as Compose does it, so that it finds them again
+                await self.inside(number, f"docker volume create --label com.docker.compose.project={shlex.quote(name)} --label "
+                                          f"com.docker.compose.volume={shlex.quote(volume[len(name) + 1:])} {shlex.quote(volume)}")
+            paths = " ".join(shlex.quote(p) for p in (f"opt/apps/{name}", *(f"var/lib/docker/volumes/{v}/_data" for v in volumes)))
+            task.say("Copying its data")
+            await pipe(await self.old.command(f"tar -C / --numeric-owner --xattrs --acls -S -cf - {paths}"),
+                       ["lxc-attach", "-n", str(number), *ATTACH, "tar -C / --numeric-owner --xattrs --acls -xpf -"])
+            task.say("Starting it in its own container")
+            await self.inside(number, f"cd {folder} && touch .ready && {{ {PULL}; }} && docker-compose up -d --remove-orphans",
+                              timeout=3600)
+        except BaseException:
+            await self.old.ssh(f"cd {folder} && docker-compose up -d", timeout=300)
+            raise
+        await self.old.remove(name, wipe=False)
+        task.say(f"{old['name']} now has its own container. A copy of its old data stays in the docker-apps VM until you delete that VM.")

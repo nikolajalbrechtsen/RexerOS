@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Exercise a running RexerOS server through its API.
 
-    REXEROS_PASSWORD=... tools/smoke.py https://192.168.1.50:8006 [vm] [container] [apps] [catalog] [v2] [devices]
+    REXEROS_PASSWORD=... tools/smoke.py https://192.168.1.50:8006 [vm] [container] [apps] [catalog] [v2] [devices] [cluster]
 
-Everything it creates is removed again, except the app store VM.
+cluster needs OTHER=address of a second server with the same password.
+Everything it creates is removed again.
 """
 import asyncio
 import base64
@@ -29,12 +30,12 @@ def ok(text):
 
 
 class Client:
-    def __init__(self, http):
-        self.http = http
+    def __init__(self, http, node=""):
+        self.http, self.base = http, f"{URL}/api{node and '/nodes/' + node}"  # another server of the cluster, if given
 
     async def call(self, method, path, body=None, expect=200):
         begun = time.monotonic()
-        async with self.http.request(method, f"{URL}/api{path}", json=body, headers={"X-RexerOS": "1"}) as reply:
+        async with self.http.request(method, f"{self.base}{path}", json=body, headers={"X-RexerOS": "1"}) as reply:
             data = await reply.json()
             if time.monotonic() - begun > 3:
                 print(f"         slow: {method} {path} {time.monotonic() - begun:.1f}s", flush=True)
@@ -70,7 +71,7 @@ class Client:
         raise AssertionError(f"{name} was not listed")
 
     def ws(self, path):
-        return self.http.ws_connect(f"{URL}/api/ws/{path}", origin=URL)
+        return self.http.ws_connect(f"{self.base}/ws/{path}", origin=URL)
 
 
 async def read_until(ws, want, limit=20):
@@ -432,60 +433,217 @@ async def test_devices(c):
     ok("gave the card back to the server")
 
 
-async def test_apps(c):
-    state = await c.call("GET", "/apps")
-    if not state["vm"]:
-        made = await c.call("POST", "/apps/setup", {"cores": 2, "memory": int(os.environ.get("APPS_MEMORY", 1024)), "disk": 20})
-        await c.task(made["task"], 1500)
-    ok("the apps VM runs Docker")
-    for name, port in (("uptime-kuma", 3001), ("vaultwarden", 8443)):
-        await c.task((await c.call("POST", f"/apps/{name}/deploy", {"settings": {"WEB_PORT": port}}))["task"], 600)
-        app = next(a for a in (await c.call("GET", "/apps"))["installed"] if a["id"] == name)
-        assert app["state"] == "running" and app["url"].endswith(f":{port}"), app
-        ok(f"installed {name}: {app['url']}")
-    for _ in range(30):
-        text = (await c.call("GET", "/apps/vaultwarden/logs"))["text"]
-        if "Rocket has launched" in text:
-            break
+async def serial(c, number, talk, limit=60):
+    """Type on a VM's serial line through the server's shell. talk is a list of (wait for this, then send this)."""
+    out = b""
+    async with c.ws("shell") as ws:
+        await ws.send_str(json.dumps({"rows": 50, "cols": 200}))
+        await ws.send_bytes(f"virsh console {number} --force\n".encode())
+        await read_until(ws, b"Escape character")
+        await ws.send_bytes(b"\n")
+        for want, send in talk:
+            out = await read_until(ws, want, limit)
+            await ws.send_bytes(send)
+        await ws.send_bytes(b"\x1d")
+    return out
+
+
+async def moved(c, there, node, kind, number, limit=300, **options):
+    await c.task((await c.call("POST", f"/{kind}/{number}/move", {"node": node, **options}))["task"], limit)
+    await c.guest(number, lambda g: g is None, 15, "leaving the first server")
+    return await there.guest(number, lambda g: g, 15, "arriving on the second server")
+
+
+async def test_cluster(c):
+    """Join OTHER, manage it from here, move guests there and back, and take it out again."""
+    other, secret = os.environ["OTHER"], os.environ["REXEROS_PASSWORD"]
+    state = (await c.call("GET", "/cluster"))["cluster"]
+    if not state:
+        found = await c.call("POST", "/cluster/look", {"address": other})
+        await c.call("POST", "/cluster/members", {**found, "password": "wrong-password"}, expect=400)
+        await c.call("POST", "/cluster/members", {**found, "password": secret})
+        state = (await c.call("GET", "/cluster"))["cluster"]
+    node = next(m["id"] for m in state["members"] if not m["me"])
+    there = Client(c.http, node)
+    for one in (c, there):  # each sees the other
+        for _ in range(15):
+            members = (await one.call("GET", "/overview"))["cluster"]["members"]
+            if all(m["me"] or m["online"] for m in members):
+                break
+            await asyncio.sleep(1)
+        else:
+            raise AssertionError(f"not online: {members}")
+    names = [await sure(one, "hostname") for one in (c, there)]
+    assert names[0] != names[1], names
+    ok(f"{names[0]} manages {names[1]}, also its shell")
+    await there.call("POST", "/cluster/leave", {}, expect=403)
+    await sweep(there)
+
+    ct = await make_container(c, "smoke-move")
+    number, base = ct["id"], f"/containers/{ct['id']}"
+    await sure(c, f"lxc-attach -n {number} -- sh -c 'echo kept >/root/mark'")
+    await c.task((await c.call("POST", f"{base}/snapshots", {"name": "first"}))["task"], 60)
+    rule = {"protocol": "tcp", "ports": "22", "source": "", "note": "x"}
+    await c.call("PUT", f"{base}/firewall", {"enabled": True, "rules": [rule]})
+    await moved(c, there, node, "containers", number)
+    await there.guest(number, lambda g: g["status"] == "running" and g["mac"] == ct["mac"] and g["ip"], 40, "running there")
+    assert await sure(there, f"lxc-attach -n {number} -- cat /root/mark") == "kept"
+    assert [s["name"] for s in await there.call("GET", f"{base}/snapshots")] == ["first"]
+    assert (await there.call("GET", f"{base}/firewall"))["rules"] == [rule]
+    await sure(c, f"test ! -e /var/lib/lxc/{number} -a ! -e /var/lib/rexeros/ct-snapshots/{number}")
+    ok("moved a running container with its files, snapshot, firewall and address")
+    mine = next(m["id"] for m in state["members"] if m["me"])
+    await moved(there, c, mine, "containers", number)
+    await drop(c, "containers", number)
+    ok("and back")
+
+    name = "smoke-alpine.iso"
+    for one in (c, there):
+        if name not in [i["name"] for i in (await one.call("GET", "/storage"))["isos"]]:
+            await one.task((await one.call("POST", "/isos", {"url": ALPINE, "name": name}))["task"], 120)
+    for firmware in os.environ.get("FIRMWARES", "bios uefi").split():
+        vm = (await c.call("POST", "/vms", {"name": f"smoke-live-{firmware}", "firmware": firmware, "cores": 1, "memory": 512,
+                                            "disk": 2, "iso": name, "cpu_type": "portable"}))["id"]
+        await serial(c, vm, [(b"login:", b"root\n"), (b"# ", b"echo in-memory >/dev/shm/mark; dd if=/dev/urandom of=/dev/vda bs=1M "
+                             b"count=300 2>/dev/null; sync; md5sum /dev/vda >/dev/shm/sum; echo re''ady\n"), (b"ready", b"\n")], 200)
+        before = next(g for g in (await c.call("GET", "/overview"))["guests"] if g["id"] == vm)
+        await moved(c, there, node, "vms", vm, mode="live")
+        now = await there.guest(vm, lambda g: g["status"] == "running", 10, "running there")
+        assert now["mac"] == before["mac"] and now["name"] == before["name"], (before, now)
+        out = await serial(there, vm, [(b"# ", b"cat /dev/shm/mark; echo 3 >/proc/sys/vm/drop_caches; md5sum -c /dev/shm/sum; echo do''ne\n"),
+                                       (b"done", b"\n")], 120)
+        assert b"in-memory" in out and b"OK" in out, out
+        async with there.ws(f"vnc/{vm}") as ws:
+            await read_until(ws, b"RFB 003.008")
+        await sure(c, f"! ls /var/lib/rexeros/images/{vm}.qcow2 /var/lib/libvirt/qemu/nvram/{vm}_VARS.fd 2>/dev/null; ! virsh dominfo {vm} 2>/dev/null")
+        ok(f"moved a running {firmware} VM: its memory and disk are intact and it kept its console")
+        # It must also start again from what was saved there, and move back switched off, with a snapshot.
+        await there.call("POST", f"/vms/{vm}/action", {"action": "stop"})
+        await there.guest(vm, lambda g: g["status"] == "stopped", 20, "stop")
+        await there.task((await there.call("POST", f"/vms/{vm}/snapshots", {"name": "clean"}))["task"], 60)
+        await moved(there, c, mine, "vms", vm)
+        assert [s["name"] for s in await c.call("GET", f"/vms/{vm}/snapshots")] == ["clean"]
+        await c.call("POST", f"/vms/{vm}/action", {"action": "start"})
+        await c.call("POST", f"/vms/{vm}/move", {"node": node, "mode": "live"}, expect=400)  # it has a snapshot
+        await drop(c, "vms", vm)
+        ok("moved it back switched off, with its snapshot, and started it")
+    for one in (c, there):
+        await one.call("DELETE", f"/isos/{name}")
+
+    small = {"disk": 1, "memory": 128, "start": False}
+    first = (await c.call("POST", "/vms", {"name": "smoke-a", **small}))["id"]
+    await asyncio.sleep(8)  # until the other server has heard of it
+    second = (await there.call("POST", "/vms", {"name": "smoke-b", **small}))["id"]
+    assert first != second, "IDs should differ within a cluster"
+    await c.call("DELETE", f"/vms/{first}")
+    await there.call("DELETE", f"/vms/{second}")
+
+    app = await install(c, "vaultwarden", {"WEB_PORT": 8443})
+    await moved(c, there, node, "containers", int(app["id"]))
+    app = await app_of(there, app["id"])
+    assert await answers(app["url"]) == 200
+    await there.task((await there.call("DELETE", f"/apps/{app['id']}"))["task"], 100)
+    ok("moved an app, which answers from the second server")
+
+    assert (await c.call("DELETE", f"/cluster/members/{node}"))["told"]
+    assert (await c.call("GET", "/cluster"))["cluster"] is None
+    ok("took the second server out of the cluster")
+
+
+async def answers(url):
+    """The page's status, as curl sees it: it copes with closed connections and redirects like a browser.
+    With VIA="ssh ... host", curl runs on another machine, which can reach the app."""
+    argv = [*os.environ.get("VIA", "").split(), "curl", "-skL", "-m", "10", "-o", "/dev/null", "-w", "%{http_code}", url]
+    code = 0
+    for _ in range(120):
+        proc = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE)
+        code = int((await proc.communicate())[0] or 0)
+        if 200 <= code < 400:
+            return code
+        await asyncio.sleep(2)
+    raise AssertionError(f"{url} answered {code}")
+
+
+async def install(c, name, settings=None, limit=900):
+    made = await c.call("POST", f"/apps/{name}/deploy", {"settings": settings or {}})
+    await c.task(made["task"], limit)
+    return await app_of(c, made["id"])
+
+
+async def app_of(c, number):
+    for _ in range(int(30 * PATIENCE)):
+        app = next((a for a in (await c.call("GET", "/apps"))["installed"] if a["id"] == number), None)
+        if app and app["state"] == "running" and app["url"]:
+            return app
         await asyncio.sleep(1)
-    assert "Rocket has launched" in text and "\x1b" not in text, text[-500:]
-    for action in ("stop", "start"):
-        await c.task((await c.call("POST", "/apps/vaultwarden/action", {"action": action}))["task"], 120)
-    await c.task((await c.call("DELETE", "/apps/vaultwarden?data=delete"))["task"], 120)
-    assert [a["id"] for a in (await c.call("GET", "/apps"))["installed"]] == ["uptime-kuma"]
-    ok("read logs, stopped, started and removed an app")
+    raise AssertionError(f"app {number} is not running: {app}")
+
+
+async def test_apps(c):
+    """The store works without any setup, and an app is an ordinary container."""
+    first = await install(c, "vaultwarden", {"WEB_PORT": 8443})
+    assert first["url"].endswith(":8443") and await answers(first["url"]) == 200
+    ok(f"installed vaultwarden on a fresh server: {first['url']}")
+    second = await install(c, "vaultwarden", {"WEB_PORT": 8443})
+    assert second["url"] != first["url"], "two apps got one address"
+    ok(f"installed it once more, with its own address: {second['url']}")
+    number, base = first["id"], f"/containers/{first['id']}"
+    assert "Rocket has launched" in (text := (await c.call("GET", f"/apps/{number}/logs"))["text"]) and "\x1b" not in text
+    inside = f"lxc-attach -n {number} -- "
+    volume = "/var/lib/docker/volumes/vaultwarden_data/_data"
+    await sure(c, f"{inside} sh -c 'echo kept > {volume}/mark; . /etc/os-release; echo $ID'")
+    for action, state in (("stop", "stopped"), ("start", "running"), ("restart", "running"), ("update", "running")):
+        await c.task((await c.call("POST", f"/apps/{number}/action", {"action": action}))["task"], 600)
+        app = next(a for a in (await c.call("GET", "/apps"))["installed"] if a["id"] == number)
+        assert app["state"] == state, (action, app)
+    ok("read logs, stopped, started, restarted and updated it")
+    await c.task((await c.call("POST", f"{base}/backup", {"storage": "local"}))["task"], 200)
+    await c.task((await c.call("DELETE", f"/apps/{number}"))["task"], 100)
+    assert number not in [a["id"] for a in (await c.call("GET", "/apps"))["installed"]]
+    backup = next(b for b in (await c.call("GET", "/backups"))["backups"] if b["guest"] == int(number))
+    await c.task((await c.call("POST", "/backups/restore", {"storage": "local", "name": backup["name"]}))["task"], 200)
+    await c.task((await c.call("POST", f"/apps/{number}/action", {"action": "start"}))["task"], 200)
+    app = await app_of(c, number)
+    assert await sure(c, f"{inside} cat {volume}/mark") == "kept" and await answers(app["url"]) == 200
+    ok("removed it, and got it back from its backup with its data")
+    for app in (first, second):
+        await c.task((await c.call("DELETE", f"/apps/{app['id']}"))["task"], 100)
+    await c.call("DELETE", f"/backups/local/{backup['name']}")
 
 
 async def test_catalog(c):
-    """Install every app, or those in ONLY=a,b, open its page, and remove it.
+    """Install every app, or those in ONLY=a,b, open its page, and remove it. SPLIT=n runs n at once."""
+    names = [a["id"] for a in (await c.call("GET", "/apps"))["catalog"]]
+    names, bad = [n for n in names if n in os.environ.get("ONLY", n).split(",")], []
 
-    Must run where the apps VM can be reached."""
-    state, bad = await c.call("GET", "/apps"), []
-    for item in state["catalog"]:
-        name = item["id"]
-        if name in [a["id"] for a in state["installed"]] or name not in os.environ.get("ONLY", name).split(","):
-            continue
-        begun = time.monotonic()
-        try:
-            await c.task((await c.call("POST", f"/apps/{name}/deploy", {}))["task"], 900)
-            url = next(a for a in (await c.call("GET", "/apps"))["installed"] if a["id"] == name)["url"]
-            code = 0
-            for _ in range(120):
-                # curl copes with closed connections and redirects the way browsers do
-                proc = await asyncio.create_subprocess_exec("curl", "-skL", "-m", "10", "-o", "/dev/null", "-w", "%{http_code}",
-                                                            url, stdout=asyncio.subprocess.PIPE)
-                code = int((await proc.communicate())[0] or 0)
-                if 200 <= code < 400:
-                    break
-                await asyncio.sleep(2)
-            assert 200 <= code < 400, f"{url} answered {code}"
-            ok(f"{name} answered {code} after {time.monotonic() - begun:.0f}s")
-        except AssertionError as err:
-            bad.append(f"{name}: {err}")
-            print(f"         FAILED {bad[-1][:600]}", flush=True)
-        if name in [a["id"] for a in (await c.call("GET", "/apps"))["installed"]]:
-            await c.task((await c.call("DELETE", f"/apps/{name}?data=delete"))["task"], 300)
+    async def one():
+        while names:
+            name, begun = names.pop(0), time.monotonic()
+            before = {a["id"] for a in (await c.call("GET", "/apps"))["installed"]}
+            try:
+                app = await install(c, name)
+                code = await answers(app["url"])
+                ok(f"{name} answered {code} after {time.monotonic() - begun:.0f}s")
+            except AssertionError as err:
+                bad.append(f"{name}: {err}")
+                print(f"         FAILED {bad[-1][:900]}", flush=True)
+            for a in (await c.call("GET", "/apps"))["installed"]:
+                if a["app"] == name and a["id"] not in before:
+                    await c.task((await c.call("DELETE", f"/apps/{a['id']}"))["task"], 300)
+
+    await asyncio.gather(*(one() for _ in range(int(os.environ.get("SPLIT", 1)))))
     assert not bad, f"{len(bad)} apps failed"
+
+
+async def sweep(c):
+    """Remove what a failed run left behind."""
+    for g in (await c.call("GET", "/overview"))["guests"]:
+        if g["name"].startswith(("smoke-", "data-")):
+            base = f"/{'vms' if g['kind'] == 'vm' else 'containers'}/{g['id']}"
+            if g["status"] != "stopped":
+                await c.call("POST", f"{base}/action", {"action": "stop"})
+            await c.guest(g["id"], lambda x: x["status"] == "stopped", 20, "stop")
+            await c.call("DELETE", base)
 
 
 async def main():
@@ -495,20 +653,15 @@ async def main():
         await c.call("POST", "/login", {"user": "root", "password": "wrong-password"}, expect=401)
         await c.call("POST", "/login", {"user": "root", "password": os.environ["REXEROS_PASSWORD"]})
         node = (await c.call("GET", "/overview"))["node"]
-        assert node["kvm"], "hardware virtualization is off"
-        ok(f"signed in to {node['hostname']} {node['version']}, KVM on")
+        assert node["kvm"] or os.environ.get("SLOW_VMS"), "hardware virtualization is off"
+        ok(f"signed in to {node['hostname']} {node['version']}, KVM {'on' if node['kvm'] else 'off'}")
         async with c.ws("shell") as ws:
             await ws.send_bytes(b"echo host-$((40+2))\n")
             await read_until(ws, b"host-42")
         ok("host shell works")
-        for g in (await c.call("GET", "/overview"))["guests"]:  # left by a failed run
-            if g["name"].startswith(("smoke-", "data-")):
-                base = f"/{'vms' if g['kind'] == 'vm' else 'containers'}/{g['id']}"
-                if g["status"] != "stopped":
-                    await c.call("POST", f"{base}/action", {"action": "stop"})
-                await c.guest(g["id"], lambda x: x["status"] == "stopped", 20, "stop")
-                await c.call("DELETE", base)
-        tests = {"vm": test_vm, "container": test_container, "apps": test_apps, "catalog": test_catalog, "v2": test_v2, "devices": test_devices}
+        await sweep(c)
+        tests = {"vm": test_vm, "container": test_container, "apps": test_apps, "catalog": test_catalog, "v2": test_v2, "devices": test_devices,
+                 "cluster": test_cluster}
         results = await asyncio.gather(*(tests[p](c) for p in PARTS), return_exceptions=True)
         bad = [f"{p}: {r!r}" for p, r in zip(PARTS, results) if r is not None]
         print("\n".join(["FAILED", *bad]) if bad else "ALL PASSED")

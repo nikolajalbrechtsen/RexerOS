@@ -24,14 +24,20 @@ copy of the project.
 Only files signed by the project are installed, and never an older version. If the new dashboard does not
 start within about a minute, the server goes back to the previous version by itself.
 
+## The app store after an update to 0.4
+
+New apps get a container each. Apps you installed earlier keep running in the `docker-apps` VM. To move one, open
+**App store**, choose **Manage** and then **Move to its own container**. Its data is copied, and its address changes. When
+all have moved, shut the VM down and delete it. Take a backup of the VM first.
+
 ## From 0.1 or 0.2
 
-1. Download `rexeros-0.3.1-upgrade.img` from the GitHub release.
+1. Download `rexeros-0.4.0-upgrade.img` from the GitHub release.
 2. In the dashboard, choose **Storage > Upload image** and pick the file.
 3. Open **System > Shell** and run:
 
    ```sh
-   bash /var/lib/rexeros/isos/rexeros-0.3.1-upgrade.img
+   bash /var/lib/rexeros/isos/rexeros-0.4.0-upgrade.img
    ```
 
 4. Sign in again. You can delete the file under **Storage**.

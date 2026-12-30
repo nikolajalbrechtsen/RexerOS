@@ -22,6 +22,6 @@
       "label": "Session key"
     }
   ],
-  "note": "Sign in as admin. Files put in /opt/apps/paperless-ngx/consume on the apps VM are added.",
+  "note": "Sign in as admin. Files put in /opt/apps/paperless-ngx/consume in the app's container are added.",
   "port_setting": "WEB_PORT"
 }

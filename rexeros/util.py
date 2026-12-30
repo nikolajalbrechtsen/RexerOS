@@ -6,6 +6,7 @@ import itertools
 import json
 import os
 import re
+import tempfile
 import time
 
 DATA_DIR = "/var/lib/rexeros"
@@ -75,6 +76,33 @@ async def run(*argv, stdin=None, timeout=60, check=True):
     if check and proc.returncode:
         raise ApiError(f"{argv[0]} failed: {text.strip()[-600:] or proc.returncode}", 500)
     return proc.returncode, text
+
+
+async def pipe(source, target, timeout=24 * 3600):
+    """Run two programs, the output of the first going into the second."""
+    read, write = os.pipe()
+    with tempfile.TemporaryFile() as errors:
+        try:
+            first = await asyncio.create_subprocess_exec(*source, stdin=asyncio.subprocess.DEVNULL, stdout=write, stderr=errors)
+            second = await asyncio.create_subprocess_exec(*target, stdin=read, stdout=errors, stderr=errors)
+        finally:
+            os.close(read)
+            os.close(write)
+        try:
+            codes = await asyncio.wait_for(asyncio.gather(first.wait(), second.wait()), timeout)
+        except BaseException:
+            for proc in (first, second):
+                if proc.returncode is None:
+                    proc.kill()
+            raise
+        if any(codes):
+            errors.seek(0)
+            raise ApiError(f"Copying failed: {errors.read().decode(errors='replace').strip()[-600:] or codes}", 500)
+
+
+def clean_text(text):
+    """Without the colour codes of terminals."""
+    return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
 
 
 class Task:

@@ -15,7 +15,7 @@ apt install mmdebstrap squashfs-tools xorriso grub-pc-bin grub-efi-amd64-bin gru
 | Build the ISO into `build/` | `os/build-iso.sh` (`--fast` for test builds) |
 | Build the update file into `build/` | `REXEROS_KEY=<private key> os/build-upgrade.sh` |
 | Install and boot it in QEMU | `tools/test-iso.sh install && tools/test-iso.sh start` (add `uefi` for UEFI) |
-| Test the running server | `REXEROS_PASSWORD=... tools/smoke.py https://127.0.0.1:8006 vm container apps v2` (`v2` needs two empty disks, as in the QEMU test; set `PATIENCE=4` on a slow server) |
+| Test the running server | `REXEROS_PASSWORD=... tools/smoke.py https://127.0.0.1:8006 vm container apps v2` (`v2` needs two empty disks, as in the QEMU test; `cluster` needs a second server with the same password in `OTHER`; set `PATIENCE=4` on a slow server) |
 
 `test-iso.sh` keeps its random root password in `/var/cache/rexeros-test/bios/password`.
 

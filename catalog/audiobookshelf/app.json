@@ -11,6 +11,6 @@
       "default": 13378
     }
   ],
-  "note": "Put audiobooks in /opt/apps/audiobookshelf/audiobooks on the apps VM.",
+  "note": "Put audiobooks in /opt/apps/audiobookshelf/audiobooks in the app's container.",
   "port_setting": "WEB_PORT"
 }

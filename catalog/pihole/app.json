@@ -17,6 +17,6 @@
       "label": "ADMIN_PASSWORD"
     }
   ],
-  "note": "Set the apps VM's address as the DNS server in your router.",
+  "note": "Set the address of the app's container as the DNS server in your router.",
   "port_setting": "WEB_PORT"
 }

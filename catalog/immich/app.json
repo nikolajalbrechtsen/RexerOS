@@ -17,6 +17,6 @@
       "label": "DB_PASSWORD"
     }
   ],
-  "note": "Needs at least 4 GB of memory in the apps VM.",
+  "note": "Needs about 4 GB of memory.",
   "port_setting": "WEB_PORT"
 }
