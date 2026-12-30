@@ -18,10 +18,8 @@ Everything is under **Settings > Updates**.
 
 **Check now** looks for updates right away. The server also looks once a day, shows *Update* in the menu, and never installs anything by itself.
 
-While the GitHub project is private, the server needs a token to see the releases. On GitHub, open
-**Settings > Developer settings > Fine-grained tokens**, make a token for the RexerOS repository only, with
-read-only access to *Contents*, and enter it in RexerOS under **Settings > Update settings > Change**. Without a
-token, *Install from file* still works.
+No GitHub account or token is needed. The access token under **Settings > Update settings** is only for a private
+copy of the project.
 
 Only files signed by the project are installed, and never an older version. If the new dashboard does not
 start within about a minute, the server goes back to the previous version by itself.
