@@ -6,13 +6,14 @@ The text consoles echo what you type; a VM console needs a VNC socket: preview.p
 """
 import pathlib
 import sys
+import tempfile
 import time
 
 from aiohttp import web
 
 ROOT = pathlib.Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
-from rexeros import apps, server, util  # noqa: E402
+from rexeros import apps, firewall, server, storage, util  # noqa: E402
 from rexeros.auth import Auth  # noqa: E402
 
 GB = 1 << 30
@@ -48,6 +49,9 @@ class Guests:
     async def shell_command(self, _number):
         return ["/bin/cat"]
 
+    async def snapshots(self, _number):
+        return [{"name": "before-update", "time": time.time() - 90000}, {"name": "clean-install", "time": time.time() - 9000}]
+
     async def images(self):
         return {"debian": ["trixie", "bookworm"], "alpine": ["edge", "3.22"]}
 
@@ -71,8 +75,8 @@ class PreviewSystem:
 
 
 class PreviewApps(apps.Apps):
-    async def overview(self):
-        data = await super().overview()
+    async def overview(self, secrets_too=True):
+        data = await super().overview(secrets_too)
         data["error"] = None
         data["installed"] = [{**self.catalog[i], "id": i, "state": s, "port": 1, "env": {"ADMIN_PASSWORD": "sample"},
                               "url": f"http://192.168.1.150:{self.catalog[i]['settings'][0]['default']}"}
@@ -80,12 +84,50 @@ class PreviewApps(apps.Apps):
         return data
 
 
+class PreviewStorages(storage.Storages):
+    def names(self):
+        return ["local", "tank"]
+
+    def folder(self, name, kind):
+        path = pathlib.Path(TEMP, name, kind)
+        path.mkdir(parents=True, exist_ok=True)
+        return str(path)
+
+    async def list(self):
+        return [{"name": "local", "kind": "folder", "total": 2000 * GB, "used": 800 * GB},
+                {"name": "tank", "kind": "zfs", "total": 8000 * GB, "used": 2100 * GB, "health": "ONLINE",
+                 "detail": "  pool: tank\n state: ONLINE\nerrors: No known data errors"}]
+
+    async def disks(self):
+        return [{"path": f"/dev/sd{c}", "size": 4000 * GB, "model": "Sample disk"} for c in "de"]
+
+
+class PreviewFirewall(firewall.Firewall):
+    async def sync(self, _guests):
+        pass
+
+
+class PreviewBackups(server.Backups):
+    def list(self):
+        return [{"guest": n, "kind": k, "guest_name": name, "time": time.time() - age, "size": size, "job": None,
+                 "name": f"{n}-20261230T020000", "storage": "tank"}
+                for n, k, name, age, size in ((101, "vm", "ubuntu-server", 30000, 4 * GB), (200, "container", "web-proxy", 30100, GB // 5),
+                                              (101, "vm", "ubuntu-server", 116400, 4 * GB))]
+
+
+TEMP = tempfile.mkdtemp(prefix="rexeros-preview-")
+server.Backups = PreviewBackups
 vms, tasks = Guests(VMS), util.Tasks()
 done = util.Task("Create container web-proxy")
 done.state = "ok"
 done.say("Container is ready")
 tasks.items.append(done)
 state = server.State(vms, Guests(CTS), PreviewSystem(), PreviewApps(vms, str(ROOT / "catalog")),
-                     Auth(check=lambda _user, password: password == "preview"), tasks)
+                     Auth(check=lambda _user, password: password == "preview", path=f"{TEMP}/users.json"), tasks,
+                     PreviewStorages(f"{TEMP}/storage.json"), PreviewFirewall(f"{TEMP}/firewall.json"), f"{TEMP}/jobs.json")
+rule = {"protocol": "tcp", "ports": "443", "source": "", "note": "Website"}
+state.firewall.data["guests"]["101"] = {"enabled": True, "rules": [rule, {**rule, "ports": "22", "source": "192.168.1.0/24", "note": "SSH"}]}
+state.backups.jobs = [{"id": "a1", "guests": "all", "time": "02:00", "days": [0, 1, 2, 3, 4, 5, 6], "storage": "tank", "keep": 7,
+                       "enabled": True, "last": time.time(), "result": {"text": "OK", "ok": True, "time": time.time() - 30000}}]
 web.run_app(server.make_app(state), host="127.0.0.1", port=8010, print=lambda *_: print("http://localhost:8010"),
             shutdown_timeout=1)

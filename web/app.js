@@ -1,6 +1,6 @@
 // RexerOS dashboard. All text reaches the page through text nodes, never as HTML.
 const root = document.getElementById("app");
-const S = { data: null, images: null, storage: null, apps: null, network: null, search: "", seen: new Map() };
+const S = { data: null, images: null, storage: null, apps: null, network: null, backups: null, firewall: null, users: null, tab: {}, search: "", seen: new Map() };
 let closeConsole = null;
 
 // --- helpers -------------------------------------------------------------
@@ -49,13 +49,19 @@ async function api(method, path, body) {
   try { reply = await fetch("/api" + path, options); } catch { throw new Error("The server is not answering."); }
   const data = await reply.json().catch(() => ({}));
   if (reply.status === 401 && path !== "/login") { S.data = null; login(); }
-  if (!reply.ok) throw new Error(data.error || `Request failed (${reply.status}).`);
+  if (!reply.ok) throw Object.assign(new Error(data.error || `Request failed (${reply.status}).`), { needCode: data.need_code });
   return data;
 }
 async function attempt(work, message) {
   try { const result = await work(); if (message) toast(message); await refresh(); return result ?? true; }
   catch (err) { toast(err.message, true); return false; }
 }
+const can = (role) => ["viewer", "operator", "admin"].indexOf(S.data?.role) >= ["viewer", "operator", "admin"].indexOf(role);
+const when = (seconds) => new Date(seconds * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+const storageSelect = (name = "storage") => select(name, S.data.storages.map((n) => [n, n === "local" ? "local (system disk)" : `${n} (ZFS)`]), "local");
+const table = (heads, rows) => h("div", { class: "scroll" }, h("table", {}, heads && h("thead", {}, h("tr", {}, heads.map((t) => h("th", {}, t)))),
+  h("tbody", {}, rows.map((cells) => h("tr", {}, cells.map((c) => h("td", {}, c)))))));
+const FOLLOW = "Started. Follow it under Dashboard.";
 const page = () => location.hash.slice(2).split("/");
 const status = (s) => h("span", { class: s === "running" ? "ok" : s === "partial" || s === "paused" ? "warn" : "dim" },
   { running: "Running", stopped: "Stopped", paused: "Paused", partial: "Partly running", unknown: "Unknown" }[s]);
@@ -98,13 +104,13 @@ async function createVM() {
     field("Installation image", select("iso", [["", isos.length ? "None" : "None. Add one under Storage"], ...isos.map((i) => [i.name, i.name])]), true),
     field("System type", os), field("Firmware", firmware),
     field("CPU cores", number("cores", 2, 1, 128)), field("Memory (MB)", number("memory", 2048, 128, 4194304)),
-    field("Disk size (GB)", number("disk", 32, 1, 65536)),
+    field("Disk size (GB)", number("disk", 32, 1, 65536)), field("Storage", storageSelect()),
     tick("autostart", "Start with server"), tick("start", "Start now", true)),
   async (f) => {
     const e = f.elements;
     const made = await api("POST", "/vms", {
       name: e.name.value, iso: e.iso.value, os: e.os.value, firmware: e.firmware.value,
-      cores: +e.cores.value, memory: +e.memory.value, disk: +e.disk.value,
+      cores: +e.cores.value, memory: +e.memory.value, disk: +e.disk.value, storage: e.storage.value,
       autostart: e.autostart.checked, start: e.start.checked,
     });
     location.hash = `#/vms/${made.id}`;
@@ -226,7 +232,7 @@ function dashboard() {
   const { node: n, guests, tasks } = S.data;
   return [
     h("div", { class: "row" }, h("h1", {}, `Node ${n.hostname}`), h("span", { class: "ok grow" }, "online"),
-      button("Create VM", "plus", createVM, "main"), button("Create container", "plus", createContainer)),
+      can("admin") && [button("Create VM", "plus", createVM, "main"), button("Create container", "plus", createContainer)]),
     !n.kvm && h("div", { class: "panel warn" }, "Hardware virtualization is off, so VMs will be very slow. Turn on AMD-V or VT-x in the BIOS. If RexerOS runs inside Proxmox, set the VM's CPU type to host."),
     S.data.guest_error && h("div", { class: "panel err" }, S.data.guest_error),
     h("div", { class: "cards" }, meter("CPU", n.cpu, `${Math.round(n.cpu)}%`, `${n.cores} cores`),
@@ -241,7 +247,8 @@ function guestPage(kind, id) {
   const vm = kind === "vms";
   const guests = S.data.guests.filter((g) => (g.kind === "vm") === vm);
   const g = guests.find((x) => String(x.id) === id) || guests[0];
-  const create = button(vm ? "Create VM" : "Create container", "plus", vm ? createVM : createContainer, "main");
+  const tab = TABS.some(([t]) => t === page()[2]) ? page()[2] : "summary";
+  const create = can("admin") && button(vm ? "Create VM" : "Create container", "plus", vm ? createVM : createContainer, "main");
   const head = h("div", { class: "row" }, h("h1", { class: "grow" }, vm ? "Virtual machines" : "Containers"), create);
   if (!g) return [head, h("div", { class: "panel empty" }, vm ? "No virtual machines yet." : "No containers yet.")];
   const base = `/${kind}/${g.id}`, on = g.status === "running";
@@ -254,19 +261,165 @@ function guestPage(kind, id) {
     h("div", { class: "panel list" }, guests.map((x) => h("a", { href: `#/${kind}/${x.id}`, "aria-current": x === g ? "true" : null }, x.name, h("small", {}, status(x.status))))),
     h("div", { style: "display:flex;flex-direction:column;gap:16px;min-width:0" },
       h("h2", {}, g.name, " ", status(g.status)),
-      h("div", { class: "row" },
+      can("operator") && h("div", { class: "row" },
         on ? [button("Console", "terminal-2", () => (vm ? vmConsole(g) : textConsole(g.name, `container/${g.id}`)), "main"),
           button("Restart", "refresh", act("reboot", "Restarting")), button("Shut down", "power", act("shutdown", "Shutting down")),
           button("Force stop", "player-stop", () => confirmBox(`Force stop ${g.name}?`, "This is like pulling the power cord. Unsaved work is lost.", "Force stop",
             () => api("POST", `${base}/action`, { action: "stop" })), "bad")]
           : [button("Start", "player-play", act("start", "Starting"), "main"),
-            button("Delete", "trash", () => confirmBox(`Delete ${g.name}?`, "This also deletes its disk. It cannot be undone.", "Delete",
+            can("admin") && button("Delete", "trash", () => confirmBox(`Delete ${g.name}?`, "This also deletes its disk. It cannot be undone.", "Delete",
               async () => { await api("DELETE", base); location.hash = `#/${kind}`; }), "bad")],
-        button("Edit", "settings", () => editGuest(g))),
-      h("div", { class: "cards" }, meter("CPU", g.cpu, `${Math.round(g.cpu)}%`, `${g.cores} ${g.cores === 1 ? "core" : "cores"}`),
+        can("admin") && button("Edit", "settings", () => editGuest(g))),
+      h("div", { class: "tabs", role: "navigation", "aria-label": g.name }, TABS.map(([t, label]) => h("a", { href: `#/${kind}/${g.id}/${t}`, "aria-current": t === tab ? "page" : null }, label))),
+      tab !== "summary" ? guestTab(g, base, tab) : [h("div", { class: "cards" }, meter("CPU", g.cpu, `${Math.round(g.cpu)}%`, `${g.cores} ${g.cores === 1 ? "core" : "cores"}`),
         meter("Memory", used, bytes(g.memory_used), `of ${bytes(g.memory)}`),
         vm && meter("Disk", g.disk_size ? 100 * g.disk_used / g.disk_size : 0, bytes(g.disk_used), `of ${bytes(g.disk_size)}`)),
-      h("dl", { class: "panel facts" }, facts.map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, String(v)))))))];
+      h("dl", { class: "panel facts" }, facts.map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, String(v)))))]))];
+}
+const TABS = [["summary", "Summary"], ["snapshots", "Snapshots"], ["backups", "Backups"], ["firewall", "Firewall"]];
+function guestTab(g, base, tab) {
+  const data = tab === "backups" ? S.backups : S.tab[`${base}/${tab}`];
+  if (!data) return h("p", { class: "dim" }, "Loading");
+  if (tab === "backups") {
+    return h("div", { class: "panel" }, h("div", { class: "row" }, h("h2", { class: "grow" }, "Backups"), can("operator") && button("Back up now", "download", () => backupNow(g, base), "main")),
+      backupTable(data.backups.filter((b) => b.guest === g.id), false));
+  }
+  if (tab === "snapshots") {
+    const vm = g.kind === "vm";
+    return h("div", { class: "panel" }, h("div", { class: "row" }, h("h2", { class: "grow" }, "Snapshots"), can("operator") && button("Take snapshot", "photo", () => dialog("Take snapshot",
+      h("div", { class: "form" }, field("Name", text("name", "", { maxlength: 63, placeholder: "before-update" }), true),
+        h("p", { class: "dim wide" }, vm ? "Saves the disk as it is now. Memory is not included." : "Saves a full copy of the container's files. A running container pauses meanwhile.")),
+      async (f) => { await api("POST", `${base}/snapshots`, { name: f.elements.name.value }); toast(FOLLOW); }, "Take snapshot"), "main")),
+    data.length ? table(null, data.map((s) => [s.name, when(s.time), can("admin") && h("div", { class: "row" },
+      button("Go back", "refresh", () => confirmBox(`Go back to ${s.name}?`, "Everything changed since then is lost. The guest must be shut down first.", "Go back", async () => { await api("POST", `${base}/snapshots/${s.name}/restore`, {}); toast(FOLLOW); })),
+      button("Delete", "trash", () => confirmBox(`Delete snapshot ${s.name}?`, "The guest itself is not changed.", "Delete", () => api("DELETE", `${base}/snapshots/${s.name}`)), "bad"))]))
+      : h("p", { class: "empty" }, "No snapshots yet. Take one before you change something risky."));
+  }
+  return h("div", { class: "panel" }, h("div", { class: "row" }, h("h2", { class: "grow" }, "Firewall ", h("span", { class: data.enabled ? "ok" : "dim" }, data.enabled ? "On" : "Off")),
+    can("admin") && button("Edit", "settings", () => firewallDialog(`Firewall for ${g.name}`, data, `${base}/firewall`))),
+  h("p", { class: "dim", style: "margin:8px 0" }, data.enabled ? "Only these incoming connections are let in. Ping and replies always work." : "All incoming connections are let in."),
+  data.enabled && ruleTable(data.rules));
+}
+const ruleTable = (rules) => (rules.length ? table(["Protocol", "Ports", "From", "Note"], rules.map((r) => [r.protocol.toUpperCase(), r.ports, r.source || "Anywhere", r.note || "–"])) : h("p", { class: "empty" }, "No rules, so nothing gets in."));
+function firewallDialog(title, data, path, server) {
+  const list = h("div", { class: "wide", style: "display:flex;flex-direction:column;gap:8px" });
+  const add = (r = {}) => {
+    const row = h("div", { class: "rule" }, h("select", { "aria-label": "Protocol" }, ["tcp", "udp"].map((p) => h("option", { value: p, selected: p === r.protocol }, p.toUpperCase()))),
+      h("input", { "aria-label": "Ports", placeholder: "443", value: r.ports || "", required: true }), h("input", { "aria-label": "From", placeholder: "Anywhere", value: r.source || "" }),
+      h("input", { "aria-label": "Note", placeholder: "Note", value: r.note || "", maxlength: 80 }), h("button", { type: "button", class: "bad", "aria-label": "Remove rule", onclick: () => row.remove() }, icon("trash")));
+    list.append(row);
+  };
+  data.rules.forEach(add);
+  dialog(title, h("div", { class: "form" }, tick("enabled", "Block incoming connections, except these", data.enabled),
+    server && field("Allow the dashboard from", h("input", { name: "source", value: data.source, placeholder: "Anywhere" }), true),
+    server && h("p", { class: "dim wide" }, `You are connected from ${data.you}. Port 8006 always stays open for the addresses above. Add port 22 below if you use SSH.`),
+    list, h("div", { class: "wide" }, button("Add rule", "plus", () => add()))),
+  async (f) => {
+    const rules = [...list.children].map((row) => { const [protocol, ports, source, note] = [...row.querySelectorAll("select,input")].map((i) => i.value); return { protocol, ports, source, note }; });
+    await api("PUT", path, { enabled: f.elements.enabled.checked, source: server ? f.elements.source.value : undefined, rules });
+    toast("Saved");
+  });
+}
+function backupNow(g, base) {
+  dialog(`Back up ${g.name}`, h("div", { class: "form" }, field("Save to", storageSelect(), true)),
+    async (f) => { await api("POST", `${base}/backup`, { storage: f.elements.storage.value }); toast(FOLLOW); }, "Back up");
+}
+function backupTable(list, names) {
+  if (!list.length) return h("p", { class: "empty" }, "No backups yet.");
+  return table([names && "Guest", "Made", "Size", "Storage", ""].filter((x) => x !== false), list.map((b) => [names && `${b.guest_name} (${b.guest})`, when(b.time), bytes(b.size), b.storage,
+    can("admin") ? h("div", { class: "row" }, button("Restore", "refresh", () => restoreBackup(b)), button("Delete", "trash", () => confirmBox("Delete this backup?", `${b.guest_name}, made ${when(b.time)}. This cannot be undone.`, "Delete", () => api("DELETE", `/backups/${b.storage}/${b.name}`)), "bad")) : ""].filter((x) => x !== false)));
+}
+function restoreBackup(b) {
+  const exists = S.data.guests.some((g) => g.id === b.guest);
+  const mode = select("mode", [...(b.guest === 900 ? [] : [["copy", "As a new copy"]]), ["same", exists ? `Replace ${b.guest_name} (${b.guest})` : `As ${b.guest_name} (${b.guest})`]], exists ? "copy" : "same");
+  dialog(`Restore ${b.guest_name}`, h("div", { class: "form" }, field("Restore", mode, true), b.kind === "vm" && field("Put the disk on", storageSelect(), true),
+    exists && h("p", { class: "warn wide" }, "Replacing loses everything changed since the backup. The guest must be shut down first.")),
+  async (f) => { await api("POST", "/backups/restore", { storage: b.storage, name: b.name, copy: mode.value === "copy", target: f.elements.storage?.value }); toast(FOLLOW); }, "Restore");
+}
+const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+function scheduleDialog(job) {
+  const j = job || { guests: "all", time: "02:00", days: [0, 1, 2, 3, 4, 5, 6], storage: "local", keep: 7, enabled: true };
+  const picks = h("fieldset", { class: "wide", hidden: j.guests === "all" }, h("legend", {}, "Guests"), S.data.guests.map((g) => h("label", { class: "tick" }, h("input", { type: "checkbox", name: "guest", value: String(g.id), checked: j.guests !== "all" && j.guests.includes(g.id) }), `${g.name} (${g.id})`)));
+  const all = select("scope", [["all", "All guests, also new ones"], ["some", "Chosen guests"]], j.guests === "all" ? "all" : "some", { onchange: () => { picks.hidden = all.value === "all"; } });
+  const store = storageSelect();
+  store.value = j.storage;
+  dialog(job ? "Edit schedule" : "New backup schedule", h("div", { class: "form" }, field("Back up", all, true), picks, field("Time", h("input", { name: "time", type: "time", value: j.time, required: true })),
+    field("Backups to keep per guest", number("keep", j.keep, 1, 365)), field("Save to", store, true),
+    h("fieldset", { class: "wide row" }, h("legend", {}, "Days"), DAYS.map((d, i) => h("label", { class: "tick" }, h("input", { type: "checkbox", name: "day", value: String(i), checked: j.days.includes(i) }), d))),
+    tick("enabled", "Schedule is on", j.enabled)),
+  async (f) => {
+    const marked = (name) => [...f.querySelectorAll(`input[name=${name}]:checked`)].map((i) => +i.value);
+    await api(job ? "PATCH" : "POST", job ? `/backup-jobs/${job.id}` : "/backup-jobs", { guests: all.value === "all" ? "all" : marked("guest"), time: f.elements.time.value, keep: +f.elements.keep.value, storage: store.value, days: marked("day"), enabled: f.elements.enabled.checked });
+  });
+}
+function backupsPage() {
+  const b = S.backups;
+  if (!b) return [h("h1", {}, "Backups"), h("p", { class: "dim" }, "Loading")];
+  const name = (id) => S.data.guests.find((g) => g.id === id)?.name || id;
+  return [h("div", { class: "row" }, h("h1", { class: "grow" }, "Backups"), can("admin") && button("New schedule", "plus", () => scheduleDialog(), "main")),
+    S.data.storages.length === 1 && h("div", { class: "panel dim" }, "Backups on the system disk do not help if that disk fails. Add a ZFS pool on other disks under Storage, and copy important backups elsewhere."),
+    h("div", { class: "panel" }, h("h2", {}, "Schedules"), b.jobs.length ? table(["When", "What", "Storage", "Keep", "Last run", ""], b.jobs.map((j) => [
+      `${j.days.length === 7 ? "Every day" : j.days.map((d) => DAYS[d]).join(", ")} at ${j.time}`, j.guests === "all" ? "All guests" : j.guests.map(name).join(", "), j.storage, j.keep,
+      !j.enabled ? h("span", { class: "dim" }, "Off") : j.result ? h("span", { class: j.result.ok ? "ok" : "err" }, `${j.result.text}, ${when(j.result.time)}`) : "Not yet",
+      can("admin") ? h("div", { class: "row" }, button("Run now", "player-play", () => attempt(() => api("POST", `/backup-jobs/${j.id}/run`, {}), FOLLOW)), button("Edit", "settings", () => scheduleDialog(j)),
+        button("Delete", "trash", () => confirmBox("Delete this schedule?", "Its backups are kept.", "Delete", () => api("DELETE", `/backup-jobs/${j.id}`)), "bad")) : ""])) : h("p", { class: "empty" }, "No schedules yet.")),
+    h("div", { class: "panel" }, h("h2", {}, "All backups"), backupTable(b.backups, true))];
+}
+function firewallPage() {
+  const f = S.firewall;
+  if (!f) return [h("h1", {}, "Firewall"), h("p", { class: "dim" }, "Loading")];
+  return [h("div", { class: "row" }, h("h1", { class: "grow" }, "Firewall"), can("admin") && button("Edit", "settings", () => firewallDialog("Server firewall", f, "/firewall", true), "main")),
+    h("div", { class: "panel" }, h("h2", {}, "This server ", h("span", { class: f.enabled ? "ok" : "dim" }, f.enabled ? "On" : "Off")),
+      h("p", { class: "dim", style: "margin:8px 0" }, f.enabled ? `The dashboard is open to ${f.source || "everyone on the network"}. Other incoming connections need a rule.` : "All incoming connections to the server are let in."), f.enabled && ruleTable(f.rules)),
+    h("div", { class: "panel" }, h("h2", {}, "VMs and containers"), h("p", { class: "dim", style: "margin-top:8px" }, "Each guest has its own firewall. Open the guest and choose Firewall."))];
+}
+const ROLES = [["viewer", "Viewer: can only look"], ["operator", "Operator: start, stop, console, snapshots, backups"], ["admin", "Admin: everything"]];
+function usersPage() {
+  const list = S.users;
+  if (!list) return [h("h1", {}, "Users"), h("p", { class: "dim" }, "Loading")];
+  return [h("div", { class: "row" }, h("h1", { class: "grow" }, "Users"), button("Add user", "plus", () => dialog("Add user", h("div", { class: "form" }, field("User name", text("name", "", { pattern: "[a-z][a-z0-9_\\-]{1,31}", title: "2 to 32 lowercase letters, numbers, dashes or underscores" }), true),
+    field("Password", h("input", { name: "password", type: "password", minlength: 8, required: true, autocomplete: "new-password" }), true), field("Role", select("role", ROLES, "operator"), true)),
+  async (f) => api("POST", "/users", { name: f.elements.name.value, password: f.elements.password.value, role: f.elements.role.value }), "Add"), "main")),
+  h("div", { class: "panel" }, table(["Name", "Role", "Two-factor", ""], list.map((u) => [u.name, u.role[0].toUpperCase() + u.role.slice(1), h("span", { class: u.totp ? "ok" : "dim" }, u.totp ? "On" : "Off"), h("div", { class: "row" },
+    u.name !== "root" && [button("Edit", "settings", () => dialog(`Edit ${u.name}`, h("div", { class: "form" }, field("Role", select("role", ROLES, u.role), true), field("New password (optional)", h("input", { name: "password", type: "password", minlength: 8, autocomplete: "new-password" }), true)),
+      async (f) => api("PATCH", `/users/${u.name}`, { role: f.elements.role.value, ...(f.elements.password.value ? { password: f.elements.password.value } : {}) }))),
+    button("Remove", "trash", () => confirmBox(`Remove ${u.name}?`, "They are signed out at once.", "Remove", () => api("DELETE", `/users/${u.name}`)), "bad")],
+    u.totp && u.name !== S.data.user && button("Turn off two-factor", "key", () => confirmBox(`Turn off two-factor for ${u.name}?`, "They can then sign in with only a password, until they set it up again.", "Turn off", () => api("PATCH", `/users/${u.name}`, { reset_totp: true })), "bad"))])))];
+}
+function qrImage(rows) {
+  const ns = "http://www.w3.org/2000/svg", svg = document.createElementNS(ns, "svg"), path = document.createElementNS(ns, "path"), size = rows.length + 8;
+  svg.setAttribute("viewBox", `0 0 ${size} ${size}`); svg.setAttribute("class", "qr"); svg.setAttribute("role", "img"); svg.setAttribute("aria-label", "QR code for your authenticator app");
+  path.setAttribute("d", rows.flatMap((row, y) => [...row].map((c, x) => (c === "1" ? `M${x + 4} ${y + 4}h1v1h-1z` : ""))).join(""));
+  svg.append(path);
+  return svg;
+}
+async function setupTotp() {
+  let start;
+  try { start = await api("POST", "/account/totp", { step: "start" }); } catch (err) { return toast(err.message, true); }
+  dialog("Turn on two-factor sign-in", [h("p", { class: "dim", style: "margin-top:10px" }, "Scan this with an authenticator app, then enter the code it shows."), qrImage(start.qr),
+    h("p", { class: "dim" }, "Or type this key: ", h("code", {}, start.secret)), h("div", { class: "form" }, field("Code", text("code", "", { inputmode: "numeric", autocomplete: "one-time-code" }), true))],
+  async (f) => {
+    const { recovery } = await api("POST", "/account/totp", { step: "confirm", code: f.elements.code.value });
+    dialog("Save your recovery codes", [h("p", { class: "dim", style: "margin:10px 0" }, "Two-factor sign-in is on. If you lose your phone, each of these codes works once in place of a code. They are not shown again."), h("pre", { style: "margin-bottom:14px;color:var(--text)" }, recovery.join("\n"))]);
+  }, "Turn on");
+}
+function account() {
+  const { user, role, totp } = S.data;
+  const box = dialog("Your account", h("div", { style: "display:flex;flex-direction:column;gap:14px;margin:14px 0" }, h("p", { class: "dim" }, `Signed in as ${user}, ${role}. Two-factor sign-in is ${totp ? "on" : "off"}.`),
+    h("div", { class: "row" }, totp ? button("Turn off two-factor", "key", () => { box.close(); dialog("Turn off two-factor sign-in", h("div", { class: "form" }, field("Code from your app", text("code", "", { autocomplete: "one-time-code" }), true)), async (f) => api("POST", "/account/totp", { step: "disable", code: f.elements.code.value }), "Turn off", "bad"); }, "bad")
+      : button("Turn on two-factor", "key", () => { box.close(); setupTotp(); }, "main"),
+    user !== "root" && button("Change password", "settings", () => { box.close(); dialog("Change password", h("div", { class: "form" }, field("Current password", h("input", { name: "old", type: "password", required: true, autocomplete: "current-password" }), true), field("New password", h("input", { name: "new", type: "password", minlength: 8, required: true, autocomplete: "new-password" }), true)),
+      async (f) => { await api("POST", "/account/password", { old: f.elements.old.value, new: f.elements.new.value }); toast("Password changed"); }); }))));
+}
+async function createPool() {
+  let disks;
+  try { disks = await api("GET", "/disks"); } catch (err) { return toast(err.message, true); }
+  if (!disks.length) return void dialog("Create ZFS pool", h("p", { class: "dim", style: "margin:14px 0" }, "No empty disks were found. Disks that already hold data are not offered, so nothing is erased by mistake."));
+  dialog("Create ZFS pool", h("div", { class: "form" }, field("Name", text("name", "tank", { pattern: "[a-z][a-z0-9\\-]{1,30}", title: "2 to 31 lowercase letters, numbers and dashes" })),
+    field("Layout", select("layout", [["stripe", "Single or striped: no protection"], ["mirror", "Mirror: survives all but one disk failing"], ["raidz1", "RAID-Z1: survives 1 failed disk, needs 3"], ["raidz2", "RAID-Z2: survives 2 failed disks, needs 4"]], disks.length > 1 ? "mirror" : "stripe")),
+    h("fieldset", { class: "wide" }, h("legend", {}, "Disks"), disks.map((d) => h("label", { class: "tick" }, h("input", { type: "checkbox", name: "disk", value: d.path }), `${d.path}, ${bytes(d.size)} ${d.model}`))),
+    h("p", { class: "dim wide" }, "In a mirror or RAID-Z, the smallest disk decides how much of each disk is used.")),
+  async (f) => { await api("POST", "/pools", { name: f.elements.name.value, layout: f.elements.layout.value, disks: [...f.querySelectorAll("input[name=disk]:checked")].map((i) => i.value) }); toast("Pool created"); }, "Create");
 }
 function installApp(app) {
   const env = (app.settings || []).filter((s) => s.type !== "secret");
@@ -304,7 +457,7 @@ function manageApp(a) {
       button("Logs", "list-details", async () => {
         try { const log = await api("GET", `/apps/${a.id}/logs`); dialog(`${a.name} logs`, h("pre", { style: "margin:14px 0" }, log.text || "No output")); } catch (err) { toast(err.message, true); }
       }),
-      button("Remove", "trash", () => {
+      can("admin") && button("Remove", "trash", () => {
         box.close();
         dialog(`Remove ${a.name}?`, h("div", { class: "form" }, tick("wipe", "Also delete the app's data. This cannot be undone.")), async (f) => {
           await api("DELETE", `/apps/${a.id}${f.elements.wipe.checked ? "?data=delete" : ""}`); toast(`Removing ${a.name}`);
@@ -321,17 +474,17 @@ function store() {
   const running = S.data.tasks.find((t) => t.title === "Set up app store" && t.state === "running");
   return [h("div", { class: "row" }, h("h1", { class: "grow" }, "App store"),
     h("input", { id: "search", type: "search", placeholder: "Search apps", "aria-label": "Search apps", style: "width:220px", value: S.search, oninput: (e) => { S.search = e.target.value; render(); } }),
-    ready && button("Custom compose", "file-code", customApp)),
+    ready && can("admin") && button("Custom compose", "file-code", customApp)),
   a.busy ? h("div", { class: "panel warn" }, `Setting up the app store. ${running?.log.at(-1) || ""} ${running?.progress ? running.progress + "%" : ""}`)
-    : !a.vm ? h("div", { class: "panel row" }, h("p", { class: "grow" }, "Set up the app store once, then install apps with one click."), button("Set up", "apps", setupStore, "main"))
+    : !a.vm ? h("div", { class: "panel row" }, h("p", { class: "grow" }, "Set up the app store once, then install apps with one click."), can("admin") && button("Set up", "apps", setupStore, "main"))
       : a.vm.status !== "running" ? h("div", { class: "panel row" }, h("p", { class: "grow" }, "The apps VM is off."), button("Start", "player-play", () => attempt(() => api("POST", `/vms/${a.vm.id}/action`, { action: "start" }), "Starting"), "main"))
         : a.error ? h("div", { class: "panel warn" }, a.error) : null,
   a.installed.length > 0 && h("div", { class: "panel" }, h("h2", { style: "margin-bottom:8px" }, "Installed"),
     h("div", { class: "scroll" }, h("table", {}, h("tbody", {}, a.installed.map((i) => h("tr", {}, h("td", {}, i.name), h("td", {}, status(i.state)),
       h("td", {}, i.url && i.state !== "stopped" ? h("a", { href: i.url, target: "_blank", rel: "noopener noreferrer" }, i.url) : "–"),
-      h("td", {}, button("Manage", "settings", () => manageApp(i))))))))),
+      h("td", {}, can("operator") && button("Manage", "settings", () => manageApp(i))))))))),
   h("div", { class: "store" }, shown.map((c) => h("div", { class: "panel app" }, icon(c.icon), h("h3", {}, c.name), h("p", {}, c.description),
-    have.has(c.id) ? button("Installed", "check", () => manageApp(have.get(c.id))) : button("Install", null, () => (ready ? installApp(c) : toast("Set up and start the app store first.", true)), "main")))),
+    have.has(c.id) ? button("Installed", "check", () => manageApp(have.get(c.id))) : can("admin") && button("Install", null, () => (ready ? installApp(c) : toast("Set up and start the app store first.", true)), "main")))),
   !shown.length && h("p", { class: "empty" }, "No apps match your search.")];
 }
 function uploadISO() {
@@ -351,14 +504,18 @@ function storagePage() {
   const s = S.storage;
   if (!s) return [h("h1", {}, "Storage"), h("p", { class: "dim" }, "Loading")];
   const names = new Map(S.data.guests.map((g) => [`${g.id}.qcow2`, g.name]));
-  return [h("div", { class: "row" }, h("h1", { class: "grow" }, "Storage"), button("Upload image", "upload", uploadISO, "main"),
+  return [h("div", { class: "row" }, h("h1", { class: "grow" }, "Storage"), can("admin") && [button("Upload image", "upload", uploadISO, "main"),
     button("Download from address", "download", () => dialog("Download image", h("div", { class: "form" },
       field("Address of the ISO file", text("url", "", { type: "url", placeholder: "https://" }), true)),
-    async (f) => { await api("POST", "/isos", { url: f.elements.url.value }); toast("Downloading. Follow it under Dashboard."); }, "Download"))),
-  h("div", { class: "cards" }, meter("Local storage", 100 * s.used / s.total, bytes(s.used), `of ${bytes(s.total)} at ${s.path}`)),
+    async (f) => { await api("POST", "/isos", { url: f.elements.url.value }); toast("Downloading. Follow it under Dashboard."); }, "Download")), button("Create ZFS pool", "database", createPool)]),
+  h("div", { class: "cards" }, s.pools.map((p) => meter(p.kind === "zfs" ? `ZFS pool ${p.name}` : "Local (system disk)", p.total ? 100 * p.used / p.total : 0, bytes(p.used), `of ${bytes(p.total)}`))),
+  s.pools.length > 1 && h("div", { class: "panel" }, h("h2", {}, "ZFS pools"), table(["Name", "Health", ""], s.pools.filter((p) => p.kind === "zfs").map((p) => [p.name, h("span", { class: p.health === "ONLINE" ? "ok" : "err" }, p.health), h("div", { class: "row" },
+    button("Details", "list-details", () => dialog(`Pool ${p.name}`, h("pre", { style: "margin:14px 0" }, p.detail || "The pool was not found."))),
+    can("admin") && [button("Check for errors", "shield-check", () => attempt(() => api("POST", `/pools/${p.name}/scrub`, {}), "Checking. See Details for progress.")),
+      button("Destroy", "trash", () => confirmBox(`Destroy pool ${p.name}?`, "The pool must be empty. Its disks can then be used for something else.", "Destroy", () => api("DELETE", `/pools/${p.name}`)), "bad")])]))),
   h("div", { class: "panel" }, h("h2", {}, "Installation images"), s.isos.length ? h("div", { class: "scroll" }, h("table", {}, h("tbody", {}, s.isos.map((i) => h("tr", {},
-    h("td", {}, i.name), h("td", {}, bytes(i.size)), h("td", {}, button("Delete", "trash", () => confirmBox(`Delete ${i.name}?`, "The file is removed from this server.", "Delete", () => api("DELETE", `/isos/${encodeURIComponent(i.name)}`)), "bad"))))))) : h("p", { class: "empty" }, "No images yet. Upload an ISO file to install a VM from it.")),
-  s.disks.length > 0 && h("div", { class: "panel" }, h("h2", {}, "VM disks"), h("div", { class: "scroll" }, h("table", {}, h("tbody", {}, s.disks.map((d) => h("tr", {}, h("td", {}, d.name), h("td", {}, names.get(d.name) || "–"), h("td", {}, bytes(d.used))))))))];
+    h("td", {}, i.name), h("td", {}, bytes(i.size)), h("td", {}, can("admin") && button("Delete", "trash", () => confirmBox(`Delete ${i.name}?`, "The file is removed from this server.", "Delete", () => api("DELETE", `/isos/${encodeURIComponent(i.name)}`)), "bad"))))))) : h("p", { class: "empty" }, "No images yet. Upload an ISO file to install a VM from it.")),
+  s.disks.length > 0 && h("div", { class: "panel" }, h("h2", {}, "VM disks"), h("div", { class: "scroll" }, h("table", {}, h("tbody", {}, s.disks.map((d) => h("tr", {}, h("td", {}, d.name), h("td", {}, names.get(d.name) || "–"), h("td", {}, d.storage), h("td", {}, bytes(d.used))))))))];
 }
 function networkPage() {
   const n = S.network;
@@ -371,21 +528,21 @@ function networkPage() {
 function systemPage() {
   const n = S.data.node;
   const power = (action, label, message) => button(label, action === "reboot" ? "refresh" : "power", () => confirmBox(`${label}?`, message, label, () => api("POST", "/power", { action })), "bad");
-  return [h("div", { class: "row" }, h("h1", { class: "grow" }, "System"), button("Shell", "terminal-2", () => textConsole(`${n.hostname} shell`, "shell"), "main"),
-    power("reboot", "Restart server", "All VMs and containers are shut down first."), power("poweroff", "Turn off server", "All VMs and containers are shut down. You need physical access to turn it on again.")),
+  return [h("div", { class: "row" }, h("h1", { class: "grow" }, "System"), can("admin") && [button("Shell", "terminal-2", () => textConsole(`${n.hostname} shell`, "shell"), "main"),
+    power("reboot", "Restart server", "All VMs and containers are shut down first."), power("poweroff", "Turn off server", "All VMs and containers are shut down. You need physical access to turn it on again.")]),
   h("dl", { class: "panel facts" }, [["RexerOS version", n.version], ["Host name", n.hostname], ["Processor", n.cpu_model], ["Cores", n.cores], ["Kernel", n.kernel], ["Uptime", ago(n.uptime)],
     ["Load", n.load.toFixed(2)], ["Hardware virtualization", n.kvm ? "On" : "Off"]].map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, String(v)))))];
 }
 
 // --- shell ---------------------------------------------------------------
 const PAGES = [["dashboard", "Dashboard", "layout-dashboard"], ["vms", "Virtual machines", "device-desktop"], ["containers", "Containers", "box"],
-  ["apps", "App store", "apps"], ["storage", "Storage", "database"], ["network", "Network", "network"], ["system", "System", "server-2"]];
+  ["apps", "App store", "apps"], ["storage", "Storage", "database"], ["backups", "Backups", "download"], ["network", "Network", "network"], ["firewall", "Firewall", "shield-check"], ["users", "Users", "user"], ["system", "System", "server-2"]];
 let drawn = "";
 function render(force) {
   if (!S.data) return;
   const [name, id] = page();
   const current = PAGES.some(([p]) => p === name) ? name : "dashboard";
-  const content = { dashboard, vms: () => guestPage("vms", id), containers: () => guestPage("containers", id), apps: store, storage: storagePage, network: networkPage, system: systemPage }[current]();
+  const content = { dashboard, vms: () => guestPage("vms", id), containers: () => guestPage("containers", id), apps: store, storage: storagePage, backups: backupsPage, network: networkPage, firewall: firewallPage, users: usersPage, system: systemPage }[current]();
   const main = h("main", {}, content.flat(Infinity).filter(Boolean));
   const key = current + (id || "") + main.outerHTML;
   if (!force && key === drawn && root.querySelector("main")) return;
@@ -393,10 +550,10 @@ function render(force) {
   const focus = document.activeElement?.id, caret = document.activeElement?.selectionStart;
   if (!root.querySelector("main")) {
     root.replaceChildren(h("header", { class: "top" }, h("span", { class: "brand grow" }, h("img", { src: "/static/logo.svg", alt: "" }), h("span", {}, "Rexer", h("b", {}, "OS"))),
-      h("span", { class: "row dim hide" }, icon("user"), S.data.user), button("Sign out", "logout", async () => { await api("POST", "/logout", {}).catch(() => {}); S.data = null; login(); })),
+      button(S.data.user, "user", account), button("Sign out", "logout", async () => { await api("POST", "/logout", {}).catch(() => {}); S.data = null; login(); })),
     h("div", { class: "shell" }, h("nav", { "aria-label": "Main" }), main));
   } else root.querySelector("main").replaceWith(main);
-  root.querySelector("nav").replaceChildren(...PAGES.map(([p, label, ico]) => h("a", { href: `#/${p}`, "aria-current": p === current ? "page" : null }, icon(ico), label)));
+  root.querySelector("nav").replaceChildren(...PAGES.filter(([p]) => p !== "users" || can("admin")).map(([p, label, ico]) => h("a", { href: `#/${p}`, "aria-current": p === current ? "page" : null }, icon(ico), label)));
   if (focus) { const el = document.getElementById(focus); el?.focus(); if (caret !== null && caret !== undefined) el?.setSelectionRange?.(caret, caret); }
 }
 let busy = false;
@@ -405,10 +562,15 @@ async function refresh() {
   busy = true;
   try {
     const [name] = page();
-    const extra = { apps: "/apps", storage: "/storage", network: "/network" }[name];
+    const [, id, tab] = page();
+    const guest = (name === "vms" || name === "containers") && id && tab;
+    const slot = guest && tab !== "backups" ? null : guest ? "backups" : name;
+    const extra = guest && slot === null ? ["snapshots", "firewall"].includes(tab) && `/${name}/${id}/${tab}`
+      : { apps: "/apps", storage: "/storage", network: "/network", backups: "/backups", firewall: "/firewall", users: can("admin") && "/users" }[slot];
     const [data, more] = await Promise.all([api("GET", "/overview"), extra ? api("GET", extra) : null]);
     S.data = data;
-    if (more) S[name] = more;
+    if (more && slot) S[slot] = more;
+    else if (more) S.tab[extra] = more;
     for (const t of data.tasks) {
       if (S.seen.get(t.id) === "running" && t.state !== "running") toast(t.state === "ok" ? `${t.title}: done` : `${t.title} failed: ${t.log.at(-1) || ""}`, t.state === "error");
       S.seen.set(t.id, t.state);
@@ -421,18 +583,22 @@ function login() {
   if (root.querySelector(".login")) return;
   drawn = "";
   const error = h("p", { class: "err", role: "alert" });
+  const code = h("label", { hidden: true }, "Two-factor code", h("input", { name: "code", inputmode: "numeric", autocomplete: "one-time-code" }));
   const form = h("form", { class: "panel", onsubmit: async (event) => {
     event.preventDefault();
     const go = form.querySelector("button");
     go.disabled = true; error.textContent = "";
     try {
-      await api("POST", "/login", { user: form.elements.user.value, password: form.elements.password.value });
+      await api("POST", "/login", { user: form.elements.user.value, password: form.elements.password.value, code: form.elements.code.value || undefined });
       root.replaceChildren(); await refresh();
-    } catch (err) { error.textContent = err.message; }
+    } catch (err) {
+      error.textContent = err.message;
+      if (err.needCode) { code.hidden = false; form.elements.code.focus(); }
+    }
     go.disabled = false;
   } }, h("span", { class: "brand" }, h("img", { src: "/static/logo.svg", alt: "" }), h("span", {}, "Rexer", h("b", {}, "OS"))),
   h("label", {}, "User name", h("input", { name: "user", value: "root", autocomplete: "username", required: true })),
-  h("label", {}, "Password", h("input", { name: "password", type: "password", autocomplete: "current-password", required: true })), error,
+  h("label", {}, "Password", h("input", { name: "password", type: "password", autocomplete: "current-password", required: true })), code, error,
   h("button", { type: "submit", class: "main" }, "Sign in"));
   root.replaceChildren(h("div", { class: "login" }, form));
   form.elements.password.focus();

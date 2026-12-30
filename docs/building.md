@@ -5,7 +5,7 @@ Everything runs as root on Debian 13, including Debian in WSL2.
 ```sh
 apt install mmdebstrap squashfs-tools xorriso grub-pc-bin grub-efi-amd64-bin grub-common mtools dosfstools \
     qemu-system-x86 qemu-utils ovmf genisoimage openssh-client curl shellcheck \
-    python3-aiohttp python3-libvirt python3-pampy python3-pytest python3-pytest-aiohttp python3-yaml
+    python3-aiohttp python3-libvirt python3-pampy python3-qrcode python3-pytest python3-pytest-aiohttp python3-yaml
 ```
 
 | Step | Command |
@@ -13,8 +13,9 @@ apt install mmdebstrap squashfs-tools xorriso grub-pc-bin grub-efi-amd64-bin gru
 | Unit tests | `python3 -m pytest` |
 | Check that catalog images exist | `python3 tools/check-catalog.py` |
 | Build the ISO into `build/` | `os/build-iso.sh` (`--fast` for test builds) |
+| Build the upgrade file into `build/` | `os/build-upgrade.sh` |
 | Install and boot it in QEMU | `tools/test-iso.sh install && tools/test-iso.sh start` (add `uefi` for UEFI) |
-| Test the running server | `REXEROS_PASSWORD=... tools/smoke.py https://127.0.0.1:8006 vm container apps` |
+| Test the running server | `REXEROS_PASSWORD=... tools/smoke.py https://127.0.0.1:8006 vm container apps v2` (`v2` needs two empty disks, as in the QEMU test; set `PATIENCE=4` on a slow server) |
 
 `test-iso.sh` keeps its random root password in `/var/cache/rexeros-test/bios/password`.
 

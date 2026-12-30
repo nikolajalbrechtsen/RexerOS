@@ -11,6 +11,7 @@ WEB=8006 SSH=2222
 [ "$FW" = uefi ] && WEB=8007 SSH=2223
 mkdir -p "$DIR"
 
+# shellcheck disable=SC2054  # QEMU options contain commas
 args=(-machine q35,accel=kvm -cpu host -smp 4 -device virtio-scsi-pci -device scsi-hd,drive=d0
       -drive "if=none,id=d0,file=$DIR/disk.qcow2,discard=unmap,cache=unsafe"
       -device virtio-net-pci,netdev=n0 -display none -vga std -monitor "unix:$DIR/monitor,server,nowait"
@@ -19,6 +20,9 @@ if [ "$FW" = uefi ]; then
     args+=(-drive "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd"
            -drive "if=pflash,format=raw,file=$DIR/vars.fd")
 fi
+# shellcheck disable=SC2054
+extra=(-drive "if=none,id=d1,file=$DIR/extra1.qcow2,cache=unsafe" -device scsi-hd,drive=d1,serial=extra1
+       -drive "if=none,id=d2,file=$DIR/extra2.qcow2,cache=unsafe" -device scsi-hd,drive=d2,serial=extra2)
 running() { [ -s "$DIR/pid" ] && kill -0 "$(cat "$DIR/pid")" 2>/dev/null; }
 
 case ${1:-} in
@@ -27,6 +31,8 @@ install)
     : >"$DIR/install.log"
     : >"$DIR/run.log"
     qemu-img create -q -f qcow2 "$DIR/disk.qcow2" 60G  # replaces an earlier test disk
+    qemu-img create -q -f qcow2 "$DIR/extra1.qcow2" 12G  # two empty disks for ZFS, attached after the installation
+    qemu-img create -q -f qcow2 "$DIR/extra2.qcow2" 12G
     [ "$FW" = uefi ] && cp /usr/share/OVMF/OVMF_VARS_4M.fd "$DIR/vars.fd"
     [ -s "$DIR/key" ] || ssh-keygen -q -t ed25519 -N '' -C rexeros-test -f "$DIR/key"
     [ -s "$DIR/password" ] || (umask 077; openssl rand -hex 12 >"$DIR/password")
@@ -45,7 +51,7 @@ install)
     echo "Installed ($FW) in ${SECONDS}s" ;;
 start)
     running && { echo "Already running." >&2; exit 1; }
-    qemu-system-x86_64 "${args[@]}" -m "${MEM:-3584}" -serial "file:$DIR/run.log" \
+    qemu-system-x86_64 "${args[@]}" "${extra[@]}" -m "${MEM:-3584}" -serial "file:$DIR/run.log" \
         -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$WEB-:8006,hostfwd=tcp:127.0.0.1:$SSH-:22"
     for _ in $(seq 1 90); do
         curl -sko /dev/null "https://127.0.0.1:$WEB/" && { echo "Dashboard answered ($FW) after ${SECONDS}s"; exit 0; }

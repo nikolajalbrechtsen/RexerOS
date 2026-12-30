@@ -2,15 +2,17 @@
 import asyncio
 import os
 import re
+import shutil
 import secrets
 import stat
 import time
 
 import aiohttp
 
-from .util import ApiError, BRIDGE, check_int, check_name, run
+from .util import ApiError, BRIDGE, DATA_DIR, check_int, check_name, run
 
 LXC = "/var/lib/lxc"
+SNAPSHOTS = f"{DATA_DIR}/ct-snapshots"
 INDEX = "https://images.linuxcontainers.org/meta/1.0/index-system"
 IMAGE_RE = re.compile(r"[a-z0-9]+")
 RELEASE_RE = re.compile(r"[A-Za-z0-9._-]+")
@@ -28,12 +30,13 @@ def parse_index(text):
     return {distro: sorted(images[distro], reverse=True) for distro in DISTROS if distro in images}
 
 
-def build_config(name, cores, memory, mac):
+def build_config(ctid, name, cores, memory, mac):
     return "\n".join([
         f"lxc.uts.name = {name}",
         "lxc.net.0.type = veth",
         f"lxc.net.0.link = {BRIDGE}",
         "lxc.net.0.flags = up",
+        f"lxc.net.0.veth.pair = ct{ctid}",  # a fixed name, which the firewall relies on
         f"lxc.net.0.hwaddr = {mac}",
         "lxc.idmap = u 0 100000 65536",
         "lxc.idmap = g 0 100000 65536",
@@ -41,6 +44,10 @@ def build_config(name, cores, memory, mac):
         "lxc.apparmor.allow_nesting = 1",
         *limits(cores, memory),
     ]) + "\n"
+
+
+def new_mac():
+    return "02:" + ":".join(f"{b:02x}" for b in secrets.token_bytes(5))
 
 
 def limits(cores, memory):
@@ -126,6 +133,7 @@ class Containers:
                 fields.setdefault(key.strip(), []).append(value.strip())
         if fields.get("State") == ["RUNNING"]:
             info["status"] = "running"
+            info["iface"] = fields.get("Link", [None])[0]
             info["ip"] = next((a for a in fields.get("IP", []) if "." in a), None)
             info["memory_used"] = int(fields.get("Memory use", ["0"])[0] or 0)
             now, ns = time.monotonic(), int(fields.get("CPU use", ["0"])[0] or 0)
@@ -157,10 +165,10 @@ class Containers:
         images = await self.images()
         if spec["release"] not in images.get(spec["distro"], []):
             raise ApiError("That system image is no longer offered.")
-        mac = "02:" + ":".join(f"{b:02x}" for b in secrets.token_bytes(5))
+        mac = new_mac()
         conf = f"/run/rexeros/ct-{ctid}.conf"
         with open(conf, "w", encoding="utf-8") as handle:
-            handle.write(build_config(spec["name"], spec["cores"], spec["memory"], mac))
+            handle.write(build_config(ctid, spec["name"], spec["cores"], spec["memory"], mac))
         task.say(f"Downloading {spec['distro']} {spec['release']}")
         try:
             _, out = await run("lxc-create", "-n", str(ctid), "-f", conf, "-t", "download", "--",
@@ -237,6 +245,101 @@ class Containers:
             raise ApiError("Stop the container before deleting it.")
         await run("systemctl", "disable", f"lxc@{ctid}.service", check=False)
         await run("lxc-destroy", "-n", str(ctid), timeout=300)
+        await run("systemctl", "reset-failed", f"lxc@{int(ctid)}.service", check=False)
+        shutil.rmtree(f"{SNAPSHOTS}/{int(ctid)}", ignore_errors=True)
+
+    def fix_names(self):
+        """Give containers made by version 0.1 the interface names the firewall uses."""
+        for ctid in self.ids():
+            with open(self._config_path(ctid), "r+", encoding="utf-8") as handle:
+                if "lxc.net.0.veth.pair" not in handle.read():
+                    handle.write(f"\nlxc.net.0.veth.pair = ct{ctid}\n")
+
+    # --- archives: used by both snapshots and backups ----------------------
+    async def export(self, ctid, target):
+        """Pack a container into one file. A running one is paused meanwhile, so its files match."""
+        self._config_path(ctid)
+        running = await self._running(ctid)
+        if running:
+            await run("lxc-freeze", "-n", str(ctid))
+        try:
+            await run("tar", "-C", f"{LXC}/{int(ctid)}", "--numeric-owner", "--xattrs", "--xattrs-include=*", "--acls",
+                      "-S", "-I", "zstd -T0 -3", "-cf", target + ".part", ".", timeout=24 * 3600)
+            os.replace(target + ".part", target)
+        finally:
+            if os.path.exists(target + ".part"):
+                os.unlink(target + ".part")
+            if running:
+                await run("lxc-unfreeze", "-n", str(ctid))
+
+    async def import_(self, archive, ctid, same):
+        """Unpack a container, replacing the one with this ID if there is one."""
+        folder, new, old = f"{LXC}/{int(ctid)}", f"{LXC}/{int(ctid)}.new", f"{LXC}/{int(ctid)}.old"
+        exists = os.path.exists(folder)
+        if exists and await self._running(ctid):
+            raise ApiError("Shut the container down first.")
+        shutil.rmtree(new, ignore_errors=True)
+        os.mkdir(new, 0o711)
+        try:
+            await run("tar", "-C", new, "--numeric-owner", "--xattrs", "--xattrs-include=*", "--acls", "-p",
+                      "-I", "zstd", "-xf", archive, timeout=24 * 3600)
+            with open(f"{new}/config", encoding="utf-8") as handle:
+                lines = handle.read().splitlines()
+            values = parse_config("\n".join(lines))
+            name = values.get("lxc.uts.name", "container")
+            fixed = {"lxc.rootfs.path": f"dir:{folder}/rootfs", "lxc.net.0.veth.pair": f"ct{int(ctid)}"}
+            if not same:
+                name = f"{name[:55]}-copy"
+                fixed["lxc.net.0.hwaddr"] = new_mac()
+            fixed["lxc.uts.name"] = name
+            lines = [ln for ln in lines if ln.partition("=")[0].strip() not in fixed]
+            with open(f"{new}/config", "w", encoding="utf-8") as handle:
+                handle.write("\n".join(lines + [f"{k} = {v}" for k, v in fixed.items()]) + "\n")
+            await asyncio.to_thread(write_hostname, f"{new}/rootfs", name)
+        except BaseException:
+            shutil.rmtree(new, ignore_errors=True)
+            raise
+        if exists:
+            shutil.rmtree(old, ignore_errors=True)
+            os.rename(folder, old)
+        os.rename(new, folder)
+        if exists:
+            await asyncio.to_thread(shutil.rmtree, old, True)
+
+    # --- snapshots --------------------------------------------------------
+    @staticmethod
+    def _snapshot(ctid, name):
+        return f"{SNAPSHOTS}/{int(ctid)}/{check_name(name)}.tar.zst"
+
+    async def snapshots(self, ctid):
+        self._config_path(ctid)
+        found = []
+        for name in os.listdir(f"{SNAPSHOTS}/{int(ctid)}") if os.path.isdir(f"{SNAPSHOTS}/{int(ctid)}") else []:
+            if name.endswith(".tar.zst"):
+                info = os.stat(f"{SNAPSHOTS}/{int(ctid)}/{name}")
+                found.append({"name": name[:-8], "time": int(info.st_mtime), "size": info.st_size})
+        return sorted(found, key=lambda s: s["time"])
+
+    async def snapshot_create(self, ctid, name):
+        path = self._snapshot(ctid, name)
+        self._config_path(ctid)
+        if os.path.exists(path):
+            raise ApiError("A snapshot with that name already exists.")
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        await self.export(ctid, path)
+
+    async def snapshot_restore(self, ctid, name):
+        path = self._snapshot(ctid, name)
+        self._config_path(ctid)
+        if not os.path.exists(path):
+            raise ApiError("There is no such snapshot.", 404)
+        await self.import_(path, ctid, True)
+
+    async def snapshot_delete(self, ctid, name):
+        path = self._snapshot(ctid, name)
+        if not os.path.exists(path):
+            raise ApiError("There is no such snapshot.", 404)
+        os.unlink(path)
 
     async def shell_command(self, ctid):
         self._config_path(ctid)

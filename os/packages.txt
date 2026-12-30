@@ -12,4 +12,8 @@ libvirt-daemon-driver-qemu swtpm swtpm-tools genisoimage
 # Containers
 lxc lxcfs uidmap libpam-cgfs dnsmasq-base nftables
 # Dashboard
-python3 python3-aiohttp python3-libvirt python3-pampy novnc node-xterm
+python3 python3-aiohttp python3-libvirt python3-pampy python3-qrcode novnc node-xterm
+# ZFS: the module is compiled for the kernel, also after kernel updates
+zfsutils-linux zfs-dkms zfs-zed dkms linux-headers-amd64
+# Backups
+tar acl zstd

@@ -13,7 +13,7 @@ LEVEL=15
 [ "$(id -u)" = 0 ] || { echo "Run this as root." >&2; exit 1; }
 
 PACKAGES=$(grep -v '^#' os/packages.txt | xargs | tr ' ' ',')
-STAMP=$(printf '%s %s %s' "$PACKAGES" "$MIRROR" "$(date +%G-%V)" | sha256sum | cut -c1-16)
+STAMP=$(printf '%s contrib %s %s' "$PACKAGES" "$MIRROR" "$(date +%G-%V)" | sha256sum | cut -c1-16)
 BASE=$WORK/base-$STAMP.tar
 ROOT=$WORK/root ISO=$WORK/iso
 mkdir -p "$WORK" "$OUT"
@@ -22,10 +22,10 @@ if [ ! -s "$BASE" ]; then  # rebuilt weekly, or when the package list changes
     echo "== Base system"
     rm -f "${WORK:?}"/base-*.tar
     mmdebstrap --format=tar --mode=root --variant=minbase --include="$PACKAGES" \
-        --components=main,non-free-firmware --aptopt='APT::Install-Recommends "false"' \
-        trixie "$BASE.part" "deb $MIRROR trixie main non-free-firmware" \
-        "deb $MIRROR trixie-updates main non-free-firmware" \
-        "deb http://security.debian.org/debian-security trixie-security main non-free-firmware"
+        --components=main,contrib,non-free-firmware --aptopt='APT::Install-Recommends "false"' \
+        trixie "$BASE.part" "deb $MIRROR trixie main contrib non-free-firmware" \
+        "deb $MIRROR trixie-updates main contrib non-free-firmware" \
+        "deb http://security.debian.org/debian-security trixie-security main contrib non-free-firmware"
     mv "$BASE.part" "$BASE"
 fi
 
@@ -34,7 +34,7 @@ rm -rf "${WORK:?}/root" "${WORK:?}/iso"
 mkdir -p "$ROOT" "$ISO/live" "$ISO/boot/grub"
 tar -xpf "$BASE" --xattrs --xattrs-include='*' --numeric-owner -C "$ROOT"
 cp -r --no-preserve=mode,ownership os/overlay/. "$ROOT/"
-chmod 755 "$ROOT/usr/local/sbin/rexeros-install"
+chmod 755 "$ROOT"/usr/local/sbin/rexeros-*
 install -d "$ROOT/usr/lib/rexeros" "$ROOT/var/lib/rexeros"
 cp -r --no-preserve=mode,ownership rexeros web catalog VERSION "$ROOT/usr/lib/rexeros/"
 find "$ROOT/usr/lib/rexeros" -name __pycache__ -prune -exec rm -rf {} +
@@ -53,11 +53,13 @@ GRUB_CMDLINE_LINUX="console=ttyS0,115200 console=tty0"
 GRUB_COLOR_NORMAL="light-green/black"
 GRUB_COLOR_HIGHLIGHT="black/light-green"
 GRUB
-systemctl --root="$ROOT" enable systemd-networkd systemd-resolved systemd-timesyncd rexeros rexeros-installer \
+systemctl --root="$ROOT" enable systemd-networkd systemd-resolved systemd-timesyncd rexeros rexeros-firewall rexeros-installer \
     ssh libvirtd.socket libvirt-guests lxcfs qemu-guest-agent 2>&1 | grep -v ^Created || true
 systemctl --root="$ROOT" disable lxc-net lxc 2>/dev/null || true
 printf 'ON_BOOT=ignore\nON_SHUTDOWN=shutdown\nSHUTDOWN_TIMEOUT=90\nPARALLEL_SHUTDOWN=8\n' >"$ROOT/etc/default/libvirt-guests"
 ln -sf /run/systemd/resolve/stub-resolv.conf "$ROOT/etc/resolv.conf"
+
+compgen -G "$ROOT/lib/modules/*/updates/dkms/zfs.ko*" >/dev/null || { echo "The ZFS module was not built." >&2; exit 1; }
 
 echo "== Image"
 cp "$ROOT"/boot/vmlinuz-* "$ISO/live/vmlinuz"

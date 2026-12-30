@@ -12,7 +12,7 @@ import yaml
 ROOT = pathlib.Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
-from rexeros import apps, containers, server, util, vms  # noqa: E402
+from rexeros import apps, auth, backups, containers, firewall, server, storage, util, vms  # noqa: E402
 from rexeros.auth import Auth  # noqa: E402
 
 HEAD = {"X-RexerOS": "1"}
@@ -55,16 +55,25 @@ async def client(aiohttp_client, tmp_path, monkeypatch):
     monkeypatch.setattr(server, "ISOS", str(tmp_path))
     monkeypatch.setattr(apps, "ROOT", str(tmp_path / "apps"))
     fake = FakeVMs()
-    auth = Auth(check=lambda user, password: password == "right")
-    st = server.State(fake, FakeContainers(), FakeSystem(), apps.Apps(fake, str(ROOT / "catalog")), auth, util.Tasks())
+    login = Auth(check=lambda user, password: password == "right", path=str(tmp_path / "users.json"))
+    monkeypatch.setattr(storage, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(firewall, "RULES", str(tmp_path / "rules.nft"))
+
+    async def nft(*_argv, **_options):
+        return 0, ""
+
+    monkeypatch.setattr(firewall, "run", nft)
+    st = server.State(fake, FakeContainers(), FakeSystem(), apps.Apps(fake, str(ROOT / "catalog")), login, util.Tasks(),
+                      storage.Storages(str(tmp_path / "s.json")), firewall.Firewall(str(tmp_path / "f.json")),
+                      str(tmp_path / "jobs.json"))
     # The test server has no TLS, so carry the Secure cookie by hand.
     made = await aiohttp_client(server.make_app(st, background=False))
     made.st, made.iso_dir = st, tmp_path
     return made
 
 
-async def sign_in(client):
-    reply = await client.post("/api/login", json={"user": "root", "password": "right"}, headers=HEAD)
+async def sign_in(client, user="root", password="right"):
+    reply = await client.post("/api/login", json={"user": user, "password": password}, headers=HEAD)
     assert reply.status == 200
     cookie = reply.cookies["rexeros"]
     assert cookie["httponly"] and cookie["secure"] and cookie["samesite"] == "Strict"
@@ -126,7 +135,7 @@ async def test_iso_upload_checks(client):
     assert (await client.put("/api/isos/debian.iso", data=b"other", headers=head)).status == 400
     for bad in ("x.txt", "..%2f..%2fx.iso", ".hidden.iso", "a%20b.iso"):
         assert (await client.put(f"/api/isos/{bad}", data=b"x", headers=head)).status in (400, 404), bad
-    assert [p.name for p in client.iso_dir.iterdir()] == ["debian.iso"]
+    assert [p.name for p in client.iso_dir.iterdir() if p.is_file()] == ["debian.iso"]
 
 
 async def test_iso_in_use_is_kept(client):
@@ -160,7 +169,7 @@ def test_vm_xml(os_type, kvm):
 
 
 def test_container_config_round_trip():
-    conf = containers.parse_config(containers.build_config("web", 2, 512, "02:00:00:00:00:01"))
+    conf = containers.parse_config(containers.build_config(101, "web", 2, 512, "02:00:00:00:00:01"))
     assert conf["lxc.uts.name"] == "web" and conf["lxc.cgroup2.memory.max"] == str(512 * 1048576)
     assert conf["lxc.idmap"].endswith("100000 65536")  # unprivileged
 
@@ -250,3 +259,207 @@ async def test_icons_used_by_the_dashboard_exist():
     icons = set(re.findall(r'<symbol id="([^"]+)"', (ROOT / "web/icons.svg").read_text()))
     named = set(re.findall(r'icon\("([a-z0-9-]+)"\)', script)) | set(re.findall(r'button\([^,()]+, "([a-z0-9-]+)"', script))
     assert named and named <= icons
+
+
+# --- version 0.2 -------------------------------------------------------------
+async def test_roles(client):
+    head = await sign_in(client)
+    for role in ("viewer", "operator"):
+        reply = await client.post("/api/users", json={"name": role, "password": "longenough", "role": role}, headers=head)
+        assert reply.status == 200
+    allowed = {}
+    for role in ("viewer", "operator"):
+        mine = await sign_in(client, role, "longenough")
+        allowed[role] = set()
+        for route in client.app.router.routes():
+            path = route.resource.canonical
+            if not path.startswith("/api/") or path in ("/api/login", "/api/logout") or route.method == "HEAD":
+                continue
+            url = re.sub(r"\{[^}]*\}", "100", path.replace("{kind}", "vms"))
+            reply = await client.request(route.method, url, headers=mine)
+            text = await reply.text()
+            if not (reply.status == 403 and "role" in text):
+                allowed[role].add((route.method, path))
+    changes = {role: {r for r in found if r[0] != "GET"} for role, found in allowed.items()}
+    assert changes["viewer"] == {("POST", "/api/account/password"), ("POST", "/api/account/totp")}
+    assert changes["operator"] - changes["viewer"] == {
+        ("POST", "/api/{kind}/{id}/action"), ("POST", "/api/{kind}/{id}/snapshots"), ("POST", "/api/{kind}/{id}/backup"),
+        ("POST", "/api/apps/{name}/action")}
+    for hidden in ("/api/users", "/api/disks", "/api/ws/shell"):
+        assert ("GET", hidden) not in allowed["operator"]
+    for hidden in ("/api/ws/vnc/{id}", "/api/ws/container/{id}", "/api/apps/{name}/logs"):
+        assert ("GET", hidden) in allowed["operator"] - allowed["viewer"]
+
+
+def test_access_table_names_real_routes():
+    real = {(r.method, r.path.replace("{kind:vms|containers}", "{kind}").replace(r"{id:\d{1,9}}", "{id}"))
+            for r in server.routes}
+    assert set(server.ACCESS) <= real
+
+
+async def test_removed_users_are_signed_out(client):
+    head = await sign_in(client)
+    await client.post("/api/users", json={"name": "anna", "password": "longenough", "role": "admin"}, headers=head)
+    anna = await sign_in(client, "anna", "longenough")
+    assert (await client.patch("/api/users/anna", json={"role": "viewer"}, headers=head)).status == 200
+    assert (await client.get("/api/overview", headers=anna)).status == 401
+    anna = await sign_in(client, "anna", "longenough")
+    await client.delete("/api/users/anna", headers=head)
+    assert (await client.get("/api/overview", headers=anna)).status == 401
+    for body in ({"name": "root"}, {"name": "Bad Name"}, {"name": "x"}):
+        reply = await client.post("/api/users", json={"password": "longenough", "role": "admin", **body}, headers=head)
+        assert reply.status == 400
+
+
+def test_totp_matches_the_standard():
+    secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"  # RFC 6238 test key
+    assert auth.totp(secret, 59 // 30) == "287082" and auth.totp(secret, 1111111109 // 30) == "081804"
+
+
+async def test_two_factor(tmp_path):
+    login = Auth(check=lambda *_: True, path=str(tmp_path / "u.json"))
+    secret = login.totp_start("root")
+    with pytest.raises(util.ApiError):
+        login.totp_confirm("root", "000000x")
+    now = int(auth.time.time() // 30)
+    recovery = login.totp_confirm("root", auth.totp(secret, now))
+    with pytest.raises(auth.NeedCode):
+        await login.login("root", "x", "a")
+    with pytest.raises(util.ApiError):  # the code that turned it on cannot be used again
+        await login.login("root", "x", "a", auth.totp(secret, now))
+    assert await login.login("root", "x", "a", auth.totp(secret, now + 1))
+    assert await login.login("root", "x", "a", recovery[0])
+    with pytest.raises(util.ApiError):
+        await login.login("root", "x", "a", recovery[0])
+    again = Auth(check=lambda *_: True, path=str(tmp_path / "u.json"))
+    with pytest.raises(auth.NeedCode):
+        await again.login("root", "x", "a")
+    assert (tmp_path / "u.json").stat().st_mode & 0o77 == 0
+    assert recovery[1] not in (tmp_path / "u.json").read_text()
+
+
+async def test_wrong_two_factor_codes_are_limited(tmp_path):
+    login = Auth(check=lambda *_: True, path=str(tmp_path / "u.json"))
+    login.totp_confirm("root", auth.totp(login.totp_start("root"), int(auth.time.time() // 30)))
+    states = []
+    for _ in range(7):
+        with pytest.raises(util.ApiError) as err:
+            await login.login("root", "x", "a", "123")
+        states.append(err.value.status)
+    assert states == [401] * 5 + [429] * 2
+
+
+def test_free_disks():
+    base = {"type": "disk", "ro": False, "fstype": None, "mountpoints": [None], "size": 1 << 40, "model": "X"}
+    disks = [{**base, "name": "sda", "path": "/dev/sda", "children": [{}]}, {**base, "name": "sdb", "path": "/dev/sdb"},
+             {**base, "name": "sdc", "path": "/dev/sdc", "fstype": "ext4"}, {**base, "name": "sr0", "path": "/dev/sr0", "type": "rom"},
+             {**base, "name": "sdd", "path": "/dev/sdd", "mountpoints": ["/x"]}]
+    assert [d["path"] for d in storage.free_disks({"blockdevices": disks})] == ["/dev/sdb"]
+
+
+@pytest.mark.parametrize("body", [
+    {"name": "mirror", "layout": "stripe", "disks": ["/dev/sdb"]}, {"name": "-f", "layout": "stripe", "disks": ["/dev/sdb"]},
+    {"name": "tank", "layout": "mirror", "disks": ["/dev/sdb"]}, {"name": "tank", "layout": "stripe", "disks": ["/dev/sda"]},
+    {"name": "tank", "layout": "mirror", "disks": ["/dev/sdb", "/dev/sdb"]}, {"name": "tank", "layout": "x", "disks": ["/dev/sdb"]}])
+async def test_bad_pools(body, tmp_path, monkeypatch):
+    store = storage.Storages(str(tmp_path / "s.json"))
+
+    async def disks():
+        return [{"path": "/dev/sdb"}]
+
+    monkeypatch.setattr(store, "disks", disks)
+    with pytest.raises(util.ApiError):
+        await store.create_pool(body)
+
+
+def test_firewall_rules():
+    rules = firewall.check_rules([{"protocol": "tcp", "ports": "443", "source": "10.0.0.5/8", "note": "\n} evil"},
+                                  {"protocol": "udp", "ports": "50 - 60".replace(" ", ""), "source": "fd00::/8"}])
+    data = {"server": {"enabled": True, "source": "10.0.0.0/8", "rules": rules},
+            "guests": {"100": {"enabled": True, "rules": rules}, "101": {"enabled": False, "rules": []},
+                       "102": {"enabled": True, "rules": []}}}
+    text = firewall.build(data, {100: {"vm100", "vnet3"}, 101: {"vm101"}})
+    assert "ip saddr 10.0.0.0/8 tcp dport 443 accept" in text and "ip6 saddr fd00::/8 udp dport 50-60 accept" in text
+    assert 'oifname "vm100" jump guest100' in text and 'oifname "vnet3" jump guest100' in text
+    assert "vm101" not in text and 'oifname "ct102" jump guest102' in text and "evil" not in text
+    for bad in ({"protocol": "icmp", "ports": "1"}, {"protocol": "tcp", "ports": "0"}, {"protocol": "tcp", "ports": "9-1"},
+                {"protocol": "tcp", "ports": "80; drop"}, {"protocol": "tcp", "ports": "80", "source": "x"}):
+        with pytest.raises(util.ApiError):
+            firewall.check_rules([bad])
+
+
+async def test_server_firewall_cannot_lock_you_out(client):
+    head = await sign_in(client)
+    reply = await client.put("/api/firewall", json={"enabled": True, "source": "192.0.2.0/24", "rules": []}, headers=head)
+    assert reply.status == 400 and "lock you out" in (await reply.json())["error"]
+    assert (await client.put("/api/firewall", json={"enabled": True, "source": "127.0.0.0/8", "rules": []},
+                             headers=head)).status == 200
+
+
+def test_schedule_times():
+    when = backups.datetime.datetime
+    job = {"time": "02:00", "days": [0, 4]}  # Monday and Friday
+    assert backups.last_due(job, when(2026, 12, 30, 12)) == when(2026, 12, 28, 2).timestamp()
+    assert backups.last_due(job, when(2026, 12, 28, 1, 59)) == when(2026, 12, 25, 2).timestamp()
+    assert backups.last_due(job, when(2026, 12, 28, 2, 0)) == when(2026, 12, 28, 2).timestamp()
+
+
+def test_retention_keeps_other_backups():
+    items = [{"guest": g, "time": t, "job": j} for g in (1, 2) for j in ("a", "b", None) for t in range(4)]
+    gone = backups.to_prune(items, "a", 3)
+    assert gone == [{"guest": 1, "time": 0, "job": "a"}, {"guest": 2, "time": 0, "job": "a"}]
+
+
+async def test_schedule_runs_once(client):
+    store = client.st.backups
+    store.add_job({"guests": "all", "time": "02:00", "days": [0, 1, 2, 3, 4, 5, 6], "storage": "local", "keep": 2})
+    ran = []
+    store.start_job = lambda job_id: (ran.append(job_id), store._job(job_id).update(last=tomorrow.timestamp()))
+    now = backups.datetime.datetime.now()
+    store.tick(now)
+    assert not ran  # made after today's time, so it waits for the next one
+    tomorrow = (now + backups.datetime.timedelta(days=1)).replace(hour=3)
+    store.tick(tomorrow)
+    store.tick(tomorrow)
+    assert len(ran) == 1
+
+
+@pytest.mark.parametrize("body", [{"time": "24:00"}, {"days": []}, {"days": [7]}, {"keep": 0}, {"storage": "x"},
+                                  {"guests": []}, {"guests": ["1"]}, {"guests": None}])
+async def test_bad_schedules(client, body):
+    good = {"guests": "all", "time": "02:00", "days": [1], "storage": "local", "keep": 2}
+    head = await sign_in(client)
+    assert (await client.post("/api/backup-jobs", json={**good, **body}, headers=head)).status == 400
+
+
+async def test_ids_with_backups_are_not_reused(client, tmp_path):
+    folder = pathlib.Path(client.st.storages.folder("local", "backups")) / "101-20260101T000000"
+    folder.mkdir()
+    (folder / "meta.json").write_text(json.dumps({"guest": 101, "kind": "vm", "guest_name": "old", "time": 1, "size": 1}))
+    assert await client.st.next_id() == 102
+    head = await sign_in(client)
+    for name in ("../../etc", "101-20260101T000000/..", "101-20260101T000001"):
+        reply = await client.post("/api/backups/restore", json={"storage": "local", "name": name}, headers=head)
+        assert reply.status == 404
+
+
+async def test_busy_guests_are_left_alone(client):
+    head = await sign_in(client)
+    client.st.vms.made[101] = {"name": "box"}
+    with client.st.busy.hold(101, "backup of box"):
+        for method, path in (("POST", "/action"), ("PATCH", ""), ("DELETE", ""), ("POST", "/backup")):
+            assert (await client.request(method, f"/api/vms/101{path}", json={}, headers=head)).status == 409
+    assert (await client.post("/api/vms/101/action", json={"action": "start"}, headers=head)).status == 200
+
+
+async def test_damaged_backups_are_refused(client):
+    store = client.st.backups
+    folder = pathlib.Path(client.st.storages.folder("local", "backups")) / "101-20260101T000000"
+    folder.mkdir()
+    (folder / "disk.qcow2").write_bytes(b"x" * 1000)
+    meta = {"guest": 101, "kind": "vm", "guest_name": "old", "time": 1, "size": 1, "sha256": backups.checksums(str(folder))}
+    (folder / "meta.json").write_text(json.dumps(meta))
+    (folder / "disk.qcow2").write_bytes(b"x" * 999)
+    args = store.check_restore({"storage": "local", "name": folder.name})
+    with pytest.raises(util.ApiError, match="damaged"):
+        await store.restore(util.Task("t"), *args)

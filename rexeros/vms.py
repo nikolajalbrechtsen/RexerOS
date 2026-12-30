@@ -1,6 +1,8 @@
 """Virtual machines, run by libvirt/QEMU. The libvirt domain name is the VM ID."""
 import asyncio
+import json
 import os
+import shutil
 import time
 import xml.etree.ElementTree as ET
 
@@ -16,6 +18,8 @@ IMAGES = f"{DATA_DIR}/images"
 ISOS = f"{DATA_DIR}/isos"
 OS_TYPES = ("linux", "windows", "other")
 FIRMWARE = ("bios", "uefi")
+NVRAM = "/var/lib/libvirt/qemu/nvram"
+TPM = "/var/lib/libvirt/swtpm"
 NS = "https://rexeros.local/vm/1"
 
 
@@ -79,6 +83,7 @@ def build_xml(vmid, spec, kvm=True):
         add(seed, "readonly")
     net = add(dev, "interface", type="bridge")
     add(net, "source", bridge=BRIDGE)
+    add(net, "target", dev=f"vm{vmid}")  # a fixed name, which the firewall relies on
     add(net, "model", type=nic)
     channel = add(dev, "channel", type="unix")
     add(channel, "target", type="virtio", name="org.qemu.guest_agent.0")
@@ -112,13 +117,16 @@ def parse_create(body):
         "memory": check_int(body, "memory", 128, 4 * 1024 * 1024, 2048),
         "disk": check_int(body, "disk", 1, 65536, 32),
         "iso": check_iso(iso) if iso else None,
+        "storage": str(body.get("storage") or "local"),
         "autostart": bool(body.get("autostart", False)),
         "start": bool(body.get("start", True)),
     }
 
 
 class VMs:
-    def __init__(self):
+    def __init__(self, storages=None):
+        self.storages = storages
+        self._last = {}
         self._conn = None
         self._cpu = {}
 
@@ -168,6 +176,9 @@ class VMs:
                         or root.find("os").get("firmware") == "efi" else "bios",
             "bridge": root.find("devices/interface/source").get("bridge"),
             "mac": root.find("devices/interface/mac").get("address"),
+            "iface": root.find("devices/interface/target").get("dev")
+                     if status != "stopped" and root.find("devices/interface/target") is not None else None,
+            "disk_path": disk.get("file") if disk is not None else None,
             "cpu": 0.0, "memory_used": 0, "disk_size": 0, "disk_used": 0, "ip": None, "uptime": 0,
         }
         if disk is not None:
@@ -214,16 +225,21 @@ class VMs:
             if not dom.name().isdigit():
                 continue
             try:
-                result.append(self._describe(dom))
-            except libvirt.libvirtError:
-                continue  # deleted while listing
+                found = self._last[dom.name()] = self._describe(dom)
+            except libvirt.libvirtError as err:
+                found = self._last.get(dom.name())
+                if err.get_error_code() == libvirt.VIR_ERR_NO_DOMAIN or not found:
+                    self._last.pop(dom.name(), None)  # deleted while listing
+                    continue
+                # otherwise it is too busy to answer: show what was last known
+            result.append(found)
         return sorted(result, key=lambda v: v["id"])
 
     async def list(self):
         return await self._call(self._sync_list)
 
     async def create(self, vmid, spec, disk_ready=False):
-        path = f"{IMAGES}/{vmid}.qcow2"
+        path = f"{self.storages.folder(spec.get('storage', 'local'), 'images')}/{vmid}.qcow2"
         spec = {**spec, "disk_path": path}
         if spec.get("iso") and not os.path.isfile(f"{ISOS}/{spec['iso']}"):
             raise ApiError("That installation image is no longer on the server.")
@@ -328,10 +344,233 @@ class VMs:
         dom = self._domain(vmid)
         if dom.isActive():
             raise ApiError("Stop the VM before deleting it.")
+        root = ET.fromstring(dom.XMLDesc())
+        files = [s.get("file", "") for s in root.findall("devices/disk[@device='disk']/source")]
         dom.undefineFlags(libvirt.VIR_DOMAIN_UNDEFINE_NVRAM | libvirt.VIR_DOMAIN_UNDEFINE_MANAGED_SAVE)
-        for path in (f"{IMAGES}/{int(vmid)}.qcow2", f"{IMAGES}/{int(vmid)}-seed.iso"):
-            if os.path.exists(path):
+        for path in files:
+            if os.path.basename(path) in (f"{int(vmid)}.qcow2", f"{int(vmid)}-seed.iso") and os.path.exists(path):
                 os.unlink(path)
+
+    async def fix_names(self):
+        """Give VMs made by version 0.1 the interface names the firewall uses, from their next start."""
+        def work():
+            for dom in self._connect().listAllDomains():
+                root = ET.fromstring(dom.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE | libvirt.VIR_DOMAIN_XML_SECURE))
+                net = root.find("devices/interface")
+                if not dom.name().isdigit() or net is None:
+                    continue
+                target = net.find("target")
+                if target is None:
+                    target = ET.SubElement(net, "target")
+                if target.get("dev") != f"vm{dom.name()}":
+                    target.set("dev", f"vm{dom.name()}")
+                    self._conn.defineXML(ET.tostring(root, encoding="unicode"))
+        await self._call(work)
+
+    # --- snapshots: kept inside the disk file, without the VM's memory ---
+    async def _disk(self, vmid):
+        """(disk path, is it on) for a VM."""
+        def look():
+            dom = self._domain(vmid)
+            source = ET.fromstring(dom.XMLDesc()).find("devices/disk[@device='disk']/source")
+            return source.get("file"), bool(dom.isActive())
+        return await self._call(look)
+
+    async def snapshots(self, vmid):
+        path, _ = await self._disk(vmid)
+        _, out = await run("qemu-img", "info", "-U", "--output=json", path)
+        return [{"name": s["name"], "time": s["date-sec"]} for s in json.loads(out).get("snapshots", [])]
+
+    def _sync_qmp(self, vmid, command, **arguments):
+        import libvirt_qemu
+        text = json.dumps({"execute": command, "arguments": arguments})
+        reply = json.loads(libvirt_qemu.qemuMonitorCommand(self._domain(vmid), text, 0))
+        if "error" in reply:
+            raise ApiError(reply["error"]["desc"], 500)
+        return reply["return"]
+
+    def _sync_live_snapshot(self, vmid, path, command, name):
+        nodes = self._sync_qmp(vmid, "query-named-block-nodes", flat=True)
+        node = next((n["node-name"] for n in nodes if n["drv"] == "qcow2" and n["file"] == path), None)
+        if not node:
+            raise ApiError("The VM's disk was not found.", 500)
+        dom = self._domain(vmid)
+        frozen = command == "blockdev-snapshot-internal-sync" and self.sync_freeze(dom)
+        try:
+            self._sync_qmp(vmid, command, device=node, name=name)
+        finally:
+            if frozen:
+                self.sync_thaw(dom)
+
+    @staticmethod
+    def sync_freeze(dom):
+        """Ask the guest agent, if there is one, to put files on disk in order."""
+        try:
+            return dom.fsFreeze() > 0
+        except libvirt.libvirtError:
+            return False
+
+    @staticmethod
+    def sync_thaw(dom):
+        try:
+            dom.fsThaw()
+        except libvirt.libvirtError:
+            pass
+
+    async def snapshot_create(self, vmid, name):
+        check_name(name)
+        if name.isdigit():
+            raise ApiError("The name needs at least one letter.")  # digits could mean a snapshot's number
+        if name in [s["name"] for s in await self.snapshots(vmid)]:
+            raise ApiError("A snapshot with that name already exists.")
+        path, active = await self._disk(vmid)
+        if active:
+            await self._call(self._sync_live_snapshot, vmid, path, "blockdev-snapshot-internal-sync", name)
+        else:
+            await run("qemu-img", "snapshot", "-c", name, path, timeout=600)
+
+    async def _known_snapshot(self, vmid, name):
+        if name not in [s["name"] for s in await self.snapshots(vmid)]:
+            raise ApiError("There is no such snapshot.", 404)
+
+    async def snapshot_restore(self, vmid, name):
+        await self._known_snapshot(vmid, name)
+        path, active = await self._disk(vmid)
+        if active:
+            raise ApiError("Shut the VM down before going back to a snapshot.")
+        await run("qemu-img", "snapshot", "-a", name, path, timeout=600)
+
+    async def snapshot_delete(self, vmid, name):
+        await self._known_snapshot(vmid, name)
+        path, active = await self._disk(vmid)
+        if active:
+            await self._call(self._sync_live_snapshot, vmid, path, "blockdev-snapshot-delete-internal-sync", name)
+        else:
+            await run("qemu-img", "snapshot", "-d", name, path, timeout=600)
+
+    # --- backup and restore ----------------------------------------------
+    async def export(self, vmid, folder, task):
+        """Write everything needed to bring this VM back into an empty folder."""
+        def details():
+            dom = self._domain(vmid)
+            text = dom.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE | libvirt.VIR_DOMAIN_XML_SECURE)
+            return text, dom.UUIDString(), bool(dom.isActive())
+        text, uuid, active = await self._call(details)
+        root = ET.fromstring(text)
+        with open(f"{folder}/domain.xml", "w", encoding="utf-8") as handle:
+            handle.write(text)
+        path, _ = await self._disk(vmid)
+        source = path
+        if active:
+            task.say("Copying the disk while the VM runs")
+            await self._call(self._sync_live_copy, vmid, f"{folder}/live.qcow2", task)
+            source = f"{folder}/live.qcow2"
+        task.say("Compressing")
+        await run("qemu-img", "convert", "-c", "-O", "qcow2", "-o", "compression_type=zstd", source,
+                  f"{folder}/disk.qcow2", timeout=24 * 3600)
+        if active:
+            os.unlink(source)
+        nvram = root.findtext("os/nvram")
+        if nvram and os.path.exists(nvram):
+            shutil.copy(nvram, f"{folder}/nvram.fd")
+        seed = f"{os.path.dirname(path)}/{vmid}-seed.iso"
+        if os.path.exists(seed):
+            shutil.copy(seed, f"{folder}/seed.iso")
+        if os.path.isdir(f"{TPM}/{uuid}"):  # holds disk encryption keys of Windows guests
+            await run("tar", "-C", f"{TPM}/{uuid}", "--numeric-owner", "-cf", f"{folder}/tpm.tar", ".")
+
+    def _sync_live_copy(self, vmid, target, task):
+        dom = self._domain(vmid)
+        disks = ET.fromstring(dom.XMLDesc()).findall("devices/disk")
+        main = next(d for d in disks if d.get("device") == "disk").find("target").get("dev")
+        job = ET.Element("domainbackup", mode="push")
+        node = ET.SubElement(job, "disks")
+        for disk in disks:
+            dev = disk.find("target").get("dev")
+            item = ET.SubElement(node, "disk", name=dev, backup="yes" if dev == main else "no")
+            if dev == main:
+                item.set("type", "file")
+                ET.SubElement(item, "target", file=target)
+                ET.SubElement(item, "driver", type="qcow2")
+        frozen = self.sync_freeze(dom)
+        try:
+            dom.backupBegin(ET.tostring(job, encoding="unicode"), None)
+        finally:
+            if frozen:
+                self.sync_thaw(dom)
+        while True:
+            stats = dom.jobStats()
+            if stats.get("type", 0) == libvirt.VIR_DOMAIN_JOB_NONE:
+                break
+            if stats.get("disk_total"):
+                task.progress = round(100 * stats.get("disk_processed", 0) / stats["disk_total"])
+            time.sleep(1)
+        task.progress = None
+        result = dom.jobStats(libvirt.VIR_DOMAIN_JOB_STATS_COMPLETED)
+        if not result.get("success", result.get("type") == libvirt.VIR_DOMAIN_JOB_COMPLETED):
+            raise ApiError(f"Copying the disk failed. {result.get('errmsg', '')}", 500)
+
+    async def definition(self, vmid):
+        flags = libvirt.VIR_DOMAIN_XML_INACTIVE | libvirt.VIR_DOMAIN_XML_SECURE
+        return await self._call(lambda: self._domain(vmid).XMLDesc(flags))
+
+    async def define(self, xml, autostart):
+        await self._call(self._sync_define, xml, autostart)
+
+    async def undefine(self, vmid):
+        """Forget a VM but leave its firmware settings and TPM, in case it must come back."""
+        flags = libvirt.VIR_DOMAIN_UNDEFINE_KEEP_NVRAM | libvirt.VIR_DOMAIN_UNDEFINE_KEEP_TPM
+        await self._call(lambda: self._domain(vmid).undefineFlags(flags))
+
+    async def import_(self, folder, vmid, storage, same):
+        """Create a VM from an export. With same, it keeps its identity; otherwise it becomes a copy."""
+        with open(f"{folder}/domain.xml", encoding="utf-8") as handle:
+            root = ET.fromstring(handle.read())
+        images = self.storages.folder(storage, "images")
+        path = f"{images}/{vmid}.qcow2"
+        if os.path.exists(path):
+            raise ApiError(f"A disk for VM {vmid} already exists on {storage}.")
+        root.find("name").text = str(vmid)
+        for disk in root.findall("devices/disk[@device='disk']"):
+            seed = disk.find("source").get("file", "").endswith("-seed.iso")
+            disk.find("source").set("file", f"{images}/{vmid}-seed.iso" if seed else path)
+        iso = root.find("devices/disk[@device='cdrom']/source")
+        if iso is not None and not os.path.exists(iso.get("file") or ""):
+            root.find("devices/disk[@device='cdrom']").remove(iso)
+        net = root.find("devices/interface")
+        if net.find("target") is None:
+            ET.SubElement(net, "target")
+        net.find("target").set("dev", f"vm{vmid}")
+        if not same:
+            uuid = root.find("uuid")
+            if uuid is not None:
+                root.remove(uuid)
+            net.remove(net.find("mac"))
+            root.find("title").text = f"{root.findtext('title')[:55]}-copy"
+        nvram = root.find("os/nvram")
+        if nvram is not None and nvram.text:
+            nvram.text = f"{NVRAM}/{vmid}_VARS.fd"
+            if os.path.exists(f"{folder}/nvram.fd"):
+                shutil.copy(f"{folder}/nvram.fd", nvram.text)
+        made = [path]
+        try:
+            await run("qemu-img", "convert", "-O", "qcow2", f"{folder}/disk.qcow2", path, timeout=24 * 3600)
+            if os.path.exists(f"{folder}/seed.iso"):
+                made.append(f"{images}/{vmid}-seed.iso")
+                shutil.copy(f"{folder}/seed.iso", made[-1])
+                os.chmod(made[-1], 0o600)
+
+            def define():
+                return self._connect().defineXML(ET.tostring(root, encoding="unicode")).UUIDString()
+            uuid = await self._call(define)
+        except BaseException:
+            for item in made:
+                if os.path.exists(item):
+                    os.unlink(item)
+            raise
+        if os.path.exists(f"{folder}/tpm.tar"):
+            os.makedirs(f"{TPM}/{uuid}", mode=0o711, exist_ok=True)
+            await run("tar", "-C", f"{TPM}/{uuid}", "--numeric-owner", "-xpf", f"{folder}/tpm.tar")
 
     async def vnc_socket(self, vmid):
         return await self._call(self._sync_vnc, vmid)
