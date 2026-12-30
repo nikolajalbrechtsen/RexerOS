@@ -1,0 +1,16 @@
+{
+  "name": "Audiobookshelf",
+  "description": "Audiobooks and podcasts",
+  "category": "Media",
+  "icon": "headphones",
+  "settings": [
+    {
+      "key": "WEB_PORT",
+      "type": "port",
+      "label": "Web port",
+      "default": 13378
+    }
+  ],
+  "note": "Put audiobooks in /opt/apps/audiobookshelf/audiobooks on the apps VM.",
+  "port_setting": "WEB_PORT"
+}

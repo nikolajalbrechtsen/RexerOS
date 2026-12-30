@@ -1,0 +1,16 @@
+{
+  "name": "FreshRSS",
+  "description": "News feed reader",
+  "category": "Reading",
+  "icon": "rss",
+  "settings": [
+    {
+      "key": "WEB_PORT",
+      "type": "port",
+      "label": "Web port",
+      "default": 8085
+    }
+  ],
+  "note": "Choose SQLite when it asks for a database.",
+  "port_setting": "WEB_PORT"
+}

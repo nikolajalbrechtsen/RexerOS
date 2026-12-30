@@ -1,0 +1,5 @@
+services:
+  it-tools:
+    image: corentinth/it-tools:latest
+    restart: unless-stopped
+    ports: ["${WEB_PORT}:80"]

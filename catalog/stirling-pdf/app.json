@@ -1,0 +1,16 @@
+{
+  "name": "Stirling PDF",
+  "description": "Edit, merge and convert PDF files",
+  "category": "Tools",
+  "icon": "file-type-pdf",
+  "memory": 2048,
+  "settings": [
+    {
+      "key": "WEB_PORT",
+      "type": "port",
+      "label": "Web port",
+      "default": 8088
+    }
+  ],
+  "port_setting": "WEB_PORT"
+}

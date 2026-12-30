@@ -1,0 +1,21 @@
+{
+  "name": "Gotify",
+  "description": "Push messages from your own servers",
+  "category": "Monitoring",
+  "icon": "bell",
+  "settings": [
+    {
+      "key": "WEB_PORT",
+      "type": "port",
+      "label": "Web port",
+      "default": 8086
+    },
+    {
+      "key": "ADMIN_PASSWORD",
+      "type": "secret",
+      "label": "Password for admin"
+    }
+  ],
+  "note": "Sign in as admin.",
+  "port_setting": "WEB_PORT"
+}

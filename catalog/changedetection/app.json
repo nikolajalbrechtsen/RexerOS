@@ -1,0 +1,16 @@
+{
+  "name": "changedetection.io",
+  "description": "Tells you when a web page changes",
+  "category": "Monitoring",
+  "icon": "eye",
+  "settings": [
+    {
+      "key": "WEB_PORT",
+      "type": "port",
+      "label": "Web port",
+      "default": 5000
+    }
+  ],
+  "note": "Anyone on your network can open it until you set a password in its settings.",
+  "port_setting": "WEB_PORT"
+}

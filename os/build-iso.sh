@@ -34,7 +34,7 @@ rm -rf "${WORK:?}/root" "${WORK:?}/iso"
 mkdir -p "$ROOT" "$ISO/live" "$ISO/boot/grub"
 tar -xpf "$BASE" --xattrs --xattrs-include='*' --numeric-owner -C "$ROOT"
 cp -r --no-preserve=mode,ownership os/overlay/. "$ROOT/"
-chmod 755 "$ROOT"/usr/local/sbin/rexeros-*
+chmod 755 "$ROOT"/usr/local/sbin/rexeros-* "$ROOT"/etc/initramfs-tools/{hooks,scripts/init-top}/rexeros-vfio
 install -d "$ROOT/usr/lib/rexeros" "$ROOT/var/lib/rexeros"
 cp -r --no-preserve=mode,ownership rexeros web catalog VERSION "$ROOT/usr/lib/rexeros/"
 find "$ROOT/usr/lib/rexeros" -name __pycache__ -prune -exec rm -rf {} +

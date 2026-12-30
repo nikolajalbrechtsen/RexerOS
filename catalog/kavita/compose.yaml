@@ -1,0 +1,7 @@
+services:
+  kavita:
+    image: jvmilazz0/kavita:latest
+    restart: unless-stopped
+    ports: ["${WEB_PORT}:5000"]
+    volumes: ["config:/kavita/config", "./books:/books"]
+volumes: {config: {}}

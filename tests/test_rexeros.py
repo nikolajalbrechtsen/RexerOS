@@ -1,18 +1,21 @@
 """Tests that need no hypervisor. Run with: python3 -m pytest tests"""
 import asyncio
+import base64
 import json
 import pathlib
 import re
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
 import pytest
 import yaml
+from aiohttp import web
 
 ROOT = pathlib.Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
-from rexeros import apps, auth, backups, containers, firewall, server, storage, util, vms  # noqa: E402
+from rexeros import apps, auth, backups, containers, firewall, passthrough, server, storage, updates, util, vms  # noqa: E402
 from rexeros.auth import Auth  # noqa: E402
 
 HEAD = {"X-RexerOS": "1"}
@@ -65,7 +68,10 @@ async def client(aiohttp_client, tmp_path, monkeypatch):
     monkeypatch.setattr(firewall, "run", nft)
     st = server.State(fake, FakeContainers(), FakeSystem(), apps.Apps(fake, str(ROOT / "catalog")), login, util.Tasks(),
                       storage.Storages(str(tmp_path / "s.json")), firewall.Firewall(str(tmp_path / "f.json")),
-                      str(tmp_path / "jobs.json"))
+                      str(tmp_path / "jobs.json"),
+                      updates.Updates("0.3.0", str(tmp_path / "u.json"), str(tmp_path / "update"), str(tmp_path / "token")),
+                      passthrough.Passthrough(str(tmp_path / "vfio.conf")))
+    st.updates.data["auto"] = False  # no network in tests
     # The test server has no TLS, so carry the Secure cookie by hand.
     made = await aiohttp_client(server.make_app(st, background=False))
     made.st, made.iso_dir = st, tmp_path
@@ -463,3 +469,159 @@ async def test_damaged_backups_are_refused(client):
     args = store.check_restore({"storage": "local", "name": folder.name})
     with pytest.raises(util.ApiError, match="damaged"):
         await store.restore(util.Task("t"), *args)
+
+
+# --- version 0.3 -------------------------------------------------------------
+def make_update(folder, version="0.4.0", key="key", name="rexeros-update"):
+    if not (folder / key).exists():
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(folder / key)], check=True)
+    (folder / f"{key}.signers").write_text("rexeros-updates " + (folder / f"{key}.pub").read_text())
+    body = b"#!/bin/bash\n# version: %s\necho hi\n__ARCHIVE__\n\x00\xff\n" % version.encode()
+    (folder / "plain").write_bytes(body)
+    (folder / "plain.sig").unlink(missing_ok=True)
+    subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", str(folder / key), "-n", name, str(folder / "plain")], check=True,
+                   stderr=subprocess.DEVNULL)
+    first, rest = body.split(b"\n", 1)
+    return b"\n".join([first, b"# signature: " + base64.b64encode((folder / "plain.sig").read_bytes()), rest])
+
+
+async def test_update_signatures(tmp_path):
+    good = make_update(tmp_path)
+    signers, path = str(tmp_path / "key.signers"), tmp_path / "file"
+
+    async def check(data, current="0.3.0", keys=signers):
+        path.write_bytes(data)
+        return await updates.verify(str(path), current, keys)
+
+    assert await check(good) == "0.4.0"
+    for current in ("0.4.0", "0.10.0"):  # no reinstalling and no going back
+        with pytest.raises(util.ApiError, match="already has"):
+            await check(good, current)
+    unsigned = good.split(b"\n", 2)
+    for bad in (good.replace(b"echo hi", b"echo ho"), good + b"x", good.replace(b"# version: 0.4.0", b"# version: 0.9.0"),
+                b"\n".join([unsigned[0], unsigned[2]]), b"", make_update(tmp_path, name="other-use"),
+                make_update(tmp_path, key="other")):
+        with pytest.raises(util.ApiError):
+            await check(bad)
+    with pytest.raises(util.ApiError, match="not made by"):  # the project's real key did not sign this
+        await check(good, keys=updates.SIGNERS)
+
+
+def test_newest_release():
+    def release(tag, **extra):
+        return {"tag_name": tag, "assets": [{"name": f"rexeros-{tag[1:]}-upgrade.img", "size": 1, "url": tag}], **extra}
+    rows = [release("v0.9.0"), release("v0.10.0"), release("v0.11.0", draft=True), {"tag_name": "v1.0.0", "assets": []},
+            release("nightly")]
+    assert updates.newest(rows, "0.3.0")["version"] == "0.10.0"
+    assert updates.newest(rows, "0.10.0") is None
+
+
+async def test_update_settings_hide_the_token(client, tmp_path):
+    head = await sign_in(client)
+    assert (await client.put("/api/updates/settings", json={"token": "bad token\n"}, headers=head)).status == 400
+    secret = "github_pat_" + "a" * 40
+    assert (await client.put("/api/updates/settings", json={"token": secret}, headers=head)).status == 200
+    assert (tmp_path / "token").stat().st_mode & 0o77 == 0
+
+    async def quiet():
+        return False
+
+    client.st.updates.running = client.st.updates._restart_needed = quiet
+    state = await client.st.updates.status(True)
+    assert state["token"] is True and secret not in json.dumps(state)
+    client.st.tasks.items.append(util.Task("Backup of 100"))
+    reply = await client.post("/api/updates/install", json={"what": "file"}, headers=head)
+    assert reply.status == 409 and "Backup of 100" in (await reply.json())["error"]
+
+
+def pci(address, cls, group, used=None, **extra):
+    return {"address": address, "class": cls, "group": group, "used": used, "name": address, "id": "1:1", "driver": None,
+            "reserved": False, **extra}
+
+
+def test_iommu_groups():
+    rows = [pci("0000:00:01.0", "060400", 1), pci("0000:01:00.0", "030000", 1), pci("0000:01:00.1", "040300", 1),
+            pci("0000:02:00.0", "020000", 2, "The server's network uses it."), pci("0000:02:00.1", "020000", 2),
+            pci("0000:00:1f.0", "060100", 3), pci("0000:00:1f.3", "040300", 3), pci("0000:05:00.0", "030000", None)]
+    devices = {r["address"]: r for r in rows}
+    assert passthrough.members(devices, "0000:01:00.0") == ["0000:01:00.0", "0000:01:00.1"]
+    assert passthrough.problem(devices, "0000:01:00.0") is None
+    assert "in use" in passthrough.problem(devices, "0000:02:00.1")
+    assert "mainboard" in passthrough.problem(devices, "0000:00:1f.3")
+    assert "IOMMU" in passthrough.problem(devices, "0000:05:00.0")
+
+
+async def test_devices_for_a_vm(tmp_path, monkeypatch):
+    held = {"reserved": True, "driver": "vfio-pci"}
+    rows = [pci("0000:01:00.0", "030000", 1, **held), pci("0000:01:00.1", "040300", 1, **held), pci("0000:02:00.0", "020000", 2),
+            pci("0000:03:00.0", "020000", 3, reserved=True, driver="igc")]
+    store = passthrough.Passthrough(str(tmp_path / "c"))
+
+    async def scan():
+        return {r["address"]: r for r in rows}
+
+    monkeypatch.setattr(store, "scan", scan)
+    assert await store.for_vm(100, ["0000:01:00.1"], []) == ["0000:01:00.0", "0000:01:00.1"]
+    other = [{"id": 101, "name": "gamer", "pci": ["0000:01:00.0"]}]
+    for wanted, owners in ((["0000:01:00.1"], other), (["0000:02:00.0"], []), (["0000:03:00.0"], []), (["x"], []), ("x", [])):
+        with pytest.raises(util.ApiError):
+            await store.for_vm(100, wanted, owners)
+
+
+def test_pci_devices_in_the_vm_definition():
+    root = vms.ET.fromstring("<domain><devices/></domain>")
+    vms.set_pci_devices(root, ["0000:0a:1f.7"])
+    assert vms.pci_devices(root) == ["0000:0a:1f.7"]
+    vms.set_pci_devices(root, [])
+    assert vms.pci_devices(root) == []
+
+
+def test_lspci_names():
+    text = '0000:01:00.0 "VGA compatible controller" "NVIDIA Corporation" "TU104 [RTX 2080]" -ra1 -p00 "ASUS" "Device 1"\n'
+    assert passthrough.parse_lspci(text)["0000:01:00.0"]["name"] == "NVIDIA Corporation TU104 [RTX 2080]"
+
+
+async def test_download_from_github(tmp_path, monkeypatch, aiohttp_server):
+    """A stand-in for GitHub: private, and it forwards downloads to another host, which must not get the token."""
+    data, seen = make_update(tmp_path), []
+    monkeypatch.setattr(updates, "SIGNERS", str(tmp_path / "key.signers"))
+    monkeypatch.setattr(updates.verify, "__defaults__", (str(tmp_path / "key.signers"),))
+
+    async def store(request):
+        seen.append(request.headers.get("Authorization"))
+        return web.Response(body=data)
+
+    files = web.Application()
+    files.router.add_get("/file", store)
+    files = await aiohttp_server(files)
+
+    async def releases(request):
+        if request.headers.get("Authorization") != "Bearer " + "t" * 30:
+            return web.Response(status=404)
+        asset = {"name": "rexeros-0.4.0-upgrade.img", "size": len(data), "url": f"{base}/repos/{updates.REPO}/releases/assets/1"}
+        return web.json_response([{"tag_name": "v0.4.0", "prerelease": True, "body": "News", "assets": [asset]}])
+
+    async def asset(request):
+        assert request.headers["Accept"] == "application/octet-stream"
+        raise web.HTTPFound(f"http://localhost:{files.port}/file")
+
+    hub = web.Application()
+    hub.router.add_get("/releases", releases)
+    hub.router.add_get(f"/repos/{updates.REPO}/releases/assets/1", asset)
+    hub = await aiohttp_server(hub)
+    base = f"http://127.0.0.1:{hub.port}"
+    monkeypatch.setattr(updates, "RELEASES", f"{base}/releases")
+    monkeypatch.setattr(updates, "API", base)
+
+    async def fake_run(*argv, **_options):
+        return (3 if argv[0] == "systemctl" else 0), "Inst openssl [1] (2 Debian)\nConf openssl\n"
+
+    monkeypatch.setattr(updates, "run", fake_run)
+    up = updates.Updates("0.3.0", str(tmp_path / "u.json"), str(tmp_path / "update"), str(tmp_path / "token"))
+    await up.check()
+    assert "private" in up.data["error"] and up.data["latest"] is None and up.data["packages"] == ["openssl"]
+    up.set_token("t" * 30)
+    await up.check()
+    assert up.data["error"] is None and up.data["latest"]["version"] == "0.4.0"
+    await up.download()
+    assert (tmp_path / "update/update").read_bytes() == data and seen == [None]

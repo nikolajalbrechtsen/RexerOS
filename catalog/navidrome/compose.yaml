@@ -1,0 +1,7 @@
+services:
+  navidrome:
+    image: deluan/navidrome:latest
+    restart: unless-stopped
+    ports: ["${WEB_PORT}:4533"]
+    volumes: ["data:/data", "./music:/music:ro"]
+volumes: {data: {}}

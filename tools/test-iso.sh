@@ -12,7 +12,7 @@ WEB=8006 SSH=2222
 mkdir -p "$DIR"
 
 # shellcheck disable=SC2054  # QEMU options contain commas
-args=(-machine q35,accel=kvm -cpu host -smp 4 -device virtio-scsi-pci -device scsi-hd,drive=d0
+args=(-machine q35,accel=kvm,kernel-irqchip=split -device intel-iommu,intremap=on,caching-mode=on -cpu host -smp 4 -device virtio-scsi-pci -device scsi-hd,drive=d0
       -drive "if=none,id=d0,file=$DIR/disk.qcow2,discard=unmap,cache=unsafe"
       -device virtio-net-pci,netdev=n0 -display none -vga std -monitor "unix:$DIR/monitor,server,nowait"
       -pidfile "$DIR/pid" -daemonize)
@@ -22,7 +22,8 @@ if [ "$FW" = uefi ]; then
 fi
 # shellcheck disable=SC2054
 extra=(-drive "if=none,id=d1,file=$DIR/extra1.qcow2,cache=unsafe" -device scsi-hd,drive=d1,serial=extra1
-       -drive "if=none,id=d2,file=$DIR/extra2.qcow2,cache=unsafe" -device scsi-hd,drive=d2,serial=extra2)
+       -drive "if=none,id=d2,file=$DIR/extra2.qcow2,cache=unsafe" -device scsi-hd,drive=d2,serial=extra2
+       -netdev user,id=n1 -device e1000e,netdev=n1)  # a spare card, to give to a VM
 running() { [ -s "$DIR/pid" ] && kill -0 "$(cat "$DIR/pid")" 2>/dev/null; }
 
 case ${1:-} in

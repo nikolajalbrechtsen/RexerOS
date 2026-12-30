@@ -1,0 +1,15 @@
+{
+  "name": "Memos",
+  "description": "Quick notes",
+  "category": "Files",
+  "icon": "note",
+  "settings": [
+    {
+      "key": "WEB_PORT",
+      "type": "port",
+      "label": "Web port",
+      "default": 5230
+    }
+  ],
+  "port_setting": "WEB_PORT"
+}

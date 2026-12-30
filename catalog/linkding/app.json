@@ -1,0 +1,21 @@
+{
+  "name": "linkding",
+  "description": "Bookmarks",
+  "category": "Reading",
+  "icon": "bookmark",
+  "settings": [
+    {
+      "key": "WEB_PORT",
+      "type": "port",
+      "label": "Web port",
+      "default": 9090
+    },
+    {
+      "key": "ADMIN_PASSWORD",
+      "type": "secret",
+      "label": "Password for admin"
+    }
+  ],
+  "note": "Sign in as admin.",
+  "port_setting": "WEB_PORT"
+}

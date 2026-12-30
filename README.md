@@ -6,29 +6,30 @@ A server operating system for running virtual machines, Linux containers and Doc
 dashboard. It is built on Debian 13 with KVM/QEMU, LXC and Docker; the installer, API, dashboard and
 app store are its own.
 
-**Version 0.2 is an early test release.** Use a spare machine or a VM without important data.
+**Version 0.3 is an early test release.** Use a spare machine or a VM without important data.
 
-## What works in 0.2
+## What works in 0.3
 
 - Bootable installer for BIOS and UEFI (Secure Boot must be off)
 - Virtual machines: create, start, stop, edit, delete, console in the browser, live usage
 - Windows VMs get UEFI, a TPM 2.0 and devices that Windows supports without extra drivers
 - Unprivileged LXC containers with a browser terminal
-- App store: 12 ready-made Docker apps, plus your own Compose files, in a separate VM
+- App store: 25 ready-made Docker apps, plus your own Compose files, in a separate VM
 - Snapshots of VMs and containers, and backups of running guests, by hand or on a schedule
 - ZFS pools on extra disks: single, mirror, RAID-Z1 and RAID-Z2
 - Firewall for the server and for each guest
 - Users with a viewer, operator or admin role, and two-factor sign-in
+- Updates of RexerOS and the system packages from the dashboard, signed and with a way back
+- PCI and GPU passthrough to VMs
 - ISO uploads and downloads, storage overview, network overview, server shell
 
 ## Not there yet
 
 | Version | Planned |
 |---|---|
-| 0.3 | Updates from the dashboard, PCI/GPU passthrough, more apps |
 | 0.4+ | Clusters, live migration, high availability, Ceph |
 
-Good to know in 0.2:
+Good to know in 0.3:
 
 - ZFS is for extra disks. The installer still puts the system on one ext4 disk.
 - Containers stay on the system disk and have no disk size limit. Their backups can go to a ZFS pool.
@@ -39,7 +40,8 @@ Good to know in 0.2:
 ## Try it
 
 - [Test RexerOS inside Proxmox](docs/proxmox.md)
-- [Upgrade from 0.1](docs/upgrade.md)
+- [Update an installed server](docs/updates.md)
+- [Give a graphics card to a VM](docs/passthrough.md)
 - [Build the ISO and run the tests](docs/building.md)
 
 After installing, open `https://<address>:8006` and sign in as `root`. The browser warns about the

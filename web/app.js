@@ -1,6 +1,6 @@
 // RexerOS dashboard. All text reaches the page through text nodes, never as HTML.
 const root = document.getElementById("app");
-const S = { data: null, images: null, storage: null, apps: null, network: null, backups: null, firewall: null, users: null, tab: {}, search: "", seen: new Map() };
+const S = { data: null, images: null, storage: null, apps: null, network: null, system: null, backups: null, firewall: null, users: null, tab: {}, search: "", seen: new Map() };
 let closeConsole = null;
 
 // --- helpers -------------------------------------------------------------
@@ -269,7 +269,8 @@ function guestPage(kind, id) {
           : [button("Start", "player-play", act("start", "Starting"), "main"),
             can("admin") && button("Delete", "trash", () => confirmBox(`Delete ${g.name}?`, "This also deletes its disk. It cannot be undone.", "Delete",
               async () => { await api("DELETE", base); location.hash = `#/${kind}`; }), "bad")],
-        can("admin") && button("Edit", "settings", () => editGuest(g))),
+        can("admin") && button("Edit", "settings", () => editGuest(g)),
+        can("admin") && vm && button("Devices", "cpu", () => vmDevices(g))),
       h("div", { class: "tabs", role: "navigation", "aria-label": g.name }, TABS.map(([t, label]) => h("a", { href: `#/${kind}/${g.id}/${t}`, "aria-current": t === tab ? "page" : null }, label))),
       tab !== "summary" ? guestTab(g, base, tab) : [h("div", { class: "cards" }, meter("CPU", g.cpu, `${Math.round(g.cpu)}%`, `${g.cores} ${g.cores === 1 ? "core" : "cores"}`),
         meter("Memory", used, bytes(g.memory_used), `of ${bytes(g.memory)}`),
@@ -487,15 +488,16 @@ function store() {
     have.has(c.id) ? button("Installed", "check", () => manageApp(have.get(c.id))) : can("admin") && button("Install", null, () => (ready ? installApp(c) : toast("Set up and start the app store first.", true)), "main")))),
   !shown.length && h("p", { class: "empty" }, "No apps match your search.")];
 }
-function uploadISO() {
-  const pick = h("input", { type: "file", accept: ".iso,.img", required: true, name: "file" });
+const uploadISO = () => uploadFile("Upload image", "ISO file", ".iso,.img", (file) => `/api/isos/${encodeURIComponent(file.name.replace(/[^A-Za-z0-9._+-]/g, "-"))}`);
+function uploadFile(title, label, accept, address, then) {
+  const pick = h("input", { type: "file", accept, required: true, name: "file" });
   const progress = h("p", { class: "dim" });
-  dialog("Upload image", h("div", { class: "form" }, h("label", { class: "wide" }, "ISO file", pick), progress), () => new Promise((done, fail) => {
+  dialog(title, h("div", { class: "form" }, h("label", { class: "wide" }, label, pick), progress), () => new Promise((done, fail) => {
     const file = pick.files[0], xhr = new XMLHttpRequest();
-    xhr.open("PUT", `/api/isos/${encodeURIComponent(file.name.replace(/[^A-Za-z0-9._+-]/g, "-"))}`);
+    xhr.open("PUT", address(file));
     xhr.setRequestHeader("X-RexerOS", "1");
     xhr.upload.onprogress = (e) => { progress.textContent = `${Math.round(100 * e.loaded / e.total)}% sent`; };
-    xhr.onload = () => { if (xhr.status < 300) return done(); let m; try { m = JSON.parse(xhr.responseText).error; } catch { m = null; } fail(new Error(m || "The upload failed.")); };
+    xhr.onload = () => { if (xhr.status < 300) { done(); then?.(JSON.parse(xhr.responseText)); return; } let m; try { m = JSON.parse(xhr.responseText).error; } catch { m = null; } fail(new Error(m || "The upload failed.")); };
     xhr.onerror = () => fail(new Error("The connection was lost during the upload."));
     xhr.send(file);
   }), "Upload");
@@ -531,7 +533,68 @@ function systemPage() {
   return [h("div", { class: "row" }, h("h1", { class: "grow" }, "System"), can("admin") && [button("Shell", "terminal-2", () => textConsole(`${n.hostname} shell`, "shell"), "main"),
     power("reboot", "Restart server", "All VMs and containers are shut down first."), power("poweroff", "Turn off server", "All VMs and containers are shut down. You need physical access to turn it on again.")]),
   h("dl", { class: "panel facts" }, [["RexerOS version", n.version], ["Host name", n.hostname], ["Processor", n.cpu_model], ["Cores", n.cores], ["Kernel", n.kernel], ["Uptime", ago(n.uptime)],
-    ["Load", n.load.toFixed(2)], ["Hardware virtualization", n.kvm ? "On" : "Off"]].map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, String(v)))))];
+    ["Load", n.load.toFixed(2)], ["Hardware virtualization", n.kvm ? "On" : "Off"]].map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, String(v))))),
+  S.system ? [updatesPanel(S.system.updates), devicesPanel(S.system.passthrough)] : h("p", { class: "dim" }, "Loading")];
+}
+const RESTARTS = "The dashboard restarts and you sign in again. VMs and containers keep running. If this server is a VM itself, take a snapshot of it first.";
+const install = (what) => async () => { await api("POST", "/updates/install", { what }); toast("The update has started"); };
+function updatesPanel(u) {
+  const admin = can("admin"), idle = !u.running && !u.checking;
+  return h("div", { class: "panel" }, h("div", { class: "row" }, h("h2", { class: "grow" }, "Updates"),
+    admin && idle && [button("Check now", "refresh", () => attempt(() => api("POST", "/updates/check", {}), "Checked for updates")),
+      button("Install from file", "upload", () => uploadFile("Install from file", "RexerOS update file", ".img", () => "/api/updates/file", ({ version }) =>
+        confirmBox(`Install RexerOS ${version}?`, `The file is signed by the project. ${RESTARTS}`, "Install", install("file")))),
+      button("Settings", "settings", updateSettings)]),
+  u.running && h("p", { class: "ok" }, "Updating. This can take up to 20 minutes. Do not turn the server off."),
+  u.checking && h("p", { class: "dim" }, "Checking"),
+  u.restart && !u.running && h("p", { class: "warn" }, "A new kernel is installed. Restart the server to use it."),
+  !u.running && u.result === false && h("p", { class: "err" }, "The last update failed. The end of its log is below. You can start it again."),
+  !u.running && u.result === true && !u.latest && h("p", { class: "ok" }, "The last update was installed."),
+  u.error && h("p", { class: "warn" }, u.error),
+  table(null, [["RexerOS", u.latest ? `Version ${u.latest.version} is available` : u.checked && !u.error ? `${u.version} is the newest version` : `Version ${u.version}`,
+    u.latest && h("div", { class: "row" }, button("What is new", "list-details", () => dialog(`RexerOS ${u.latest.version}`, h("pre", { class: "notes" }, u.latest.notes || "No notes."))),
+      admin && idle && button("Install", "download", () => confirmBox(`Install RexerOS ${u.latest.version}?`, RESTARTS, "Install", install("latest")), "main"))],
+  ["System packages", u.packages.length ? `${u.packages.length} ${u.packages.length === 1 ? "update" : "updates"}` : u.checked ? "Up to date" : "Not checked yet",
+    u.packages.length > 0 && h("div", { class: "row" }, button("Show", "list-details", () => dialog("System packages", h("pre", { class: "notes" }, u.packages.join("\n")))),
+      admin && idle && button("Install", "download", () => confirmBox("Install the system updates?", "These are security and bug fixes from Debian. The dashboard can be away for a moment.", "Install", install("packages")), "main"))]]),
+  h("p", { class: "dim" }, u.checked ? `Last checked ${when(u.checked)}.` : "Not checked yet."),
+  u.log.length > 0 && (u.running || u.result === false) && h("pre", { class: "notes" }, u.log.join("\n")));
+}
+function updateSettings() {
+  const u = S.system.updates;
+  const token = h("input", { name: "token", type: "password", autocomplete: "off", placeholder: u.token ? "Saved. Type to replace it" : "" });
+  const forget = tick("forget", "Forget the saved token", false);
+  dialog("Update settings", h("div", { class: "form" }, tick("auto", "Look for updates every day. Nothing is installed by itself", u.auto),
+    field("GitHub access token", token, true), h("p", { class: "dim wide" }, "Needed only while the RexerOS project is private. On GitHub, make a fine-grained token for the RexerOS repository alone, with read-only access to Contents."), u.token && forget),
+  async (f) => {
+    const e = f.elements;
+    await api("PUT", "/updates/settings", { auto: e.auto.checked, ...(e.forget?.checked ? { token: null } : e.token.value ? { token: e.token.value.trim() } : {}) });
+    toast("Saved");
+  });
+}
+function devicesPanel(p) {
+  const admin = can("admin"), title = h("h2", { class: "grow" }, "Devices for VMs");
+  if (!p.iommu) return h("div", { class: "panel" }, h("div", { class: "row" }, title, admin && !p.iommu_set && button("Turn on", "power", () => confirmBox("Turn on the IOMMU?", "This lets a VM use a graphics card or another PCI device directly. It takes effect at the next restart.", "Turn on", async () => { await api("POST", "/passthrough/iommu", {}); toast(FOLLOW); }), "main")),
+    h("p", { class: "dim", style: "margin-top:8px" }, p.iommu_set ? "Restart the server. If this message stays, turn on VT-d or AMD-Vi (IOMMU) in the BIOS." : "Give a graphics card or another PCI device to a VM. The IOMMU must be on first."));
+  const reserve = (d, on) => confirmBox(on ? `Reserve ${d.name}?` : `Give back ${d.name}?`,
+    on ? `${d.with.length ? `These share its IOMMU group and come along: ${d.with.join(", ")}. ` : ""}The server cannot use it after the next restart. If this is the only graphics card, the server's own screen goes dark; the dashboard still works.` : "The server can use it again after the next restart.",
+    on ? "Reserve" : "Give back", async () => { await api("PUT", `/passthrough/${d.address}`, { reserve: on }); toast(FOLLOW); });
+  return h("div", { class: "panel" }, title,
+    h("p", { class: "dim", style: "margin:8px 0" }, "Reserve a device, restart the server, then choose Devices on a VM that is shut down."),
+    p.restart && h("p", { class: "warn" }, "Restart the server to finish the change."),
+    p.missing.length > 0 && h("p", { class: "warn" }, `Reserved devices that are gone or replaced: ${p.missing.join(", ")}.`),
+    table(["Device", "Address", "State", ""], p.devices.map((d) => [h("span", {}, d.name, h("br"), h("span", { class: "dim" }, d.type)), d.address,
+      d.vm ? h("span", { class: "ok" }, `Used by ${d.vm}`) : d.ready ? h("span", { class: "ok" }, "Ready for a VM") : d.reserved ? h("span", { class: "warn" }, "Reserved after a restart") : h("span", { class: "dim" }, d.problem || "Used by the server"),
+      admin && (d.reserved ? !d.vm && button("Give back", "refresh", () => reserve(d, false)) : !d.problem && button("Reserve", "cpu", () => reserve(d, true)))])));
+}
+async function vmDevices(g) {
+  let p;
+  try { p = (await api("GET", "/system")).passthrough; } catch (err) { return toast(err.message, true); }
+  const list = p.devices.filter((d) => d.ready && (!d.vm || g.pci.includes(d.address)));
+  dialog(`Devices for ${g.name}`, h("div", { class: "form" }, list.length ? h("fieldset", { class: "wide" }, h("legend", {}, "PCI devices"), list.map((d) => h("label", { class: "tick" }, h("input", { type: "checkbox", name: "pci", value: d.address, checked: g.pci.includes(d.address) }), `${d.name} (${d.address})`)))
+    : h("p", { class: "dim wide" }, "No device is ready. Reserve one under System, then restart the server."),
+    h("p", { class: "dim wide" }, "Graphics cards work best in a VM with UEFI firmware. The VM must be shut down.")),
+  async (f) => api("PATCH", `/vms/${g.id}`, { pci: [...f.querySelectorAll("input[name=pci]:checked")].map((i) => i.value) }));
 }
 
 // --- shell ---------------------------------------------------------------
@@ -566,8 +629,9 @@ async function refresh() {
     const guest = (name === "vms" || name === "containers") && id && tab;
     const slot = guest && tab !== "backups" ? null : guest ? "backups" : name;
     const extra = guest && slot === null ? ["snapshots", "firewall"].includes(tab) && `/${name}/${id}/${tab}`
-      : { apps: "/apps", storage: "/storage", network: "/network", backups: "/backups", firewall: "/firewall", users: can("admin") && "/users" }[slot];
+      : { apps: "/apps", storage: "/storage", network: "/network", backups: "/backups", firewall: "/firewall", users: can("admin") && "/users", system: "/system" }[slot];
     const [data, more] = await Promise.all([api("GET", "/overview"), extra ? api("GET", extra) : null]);
+    if (S.data && S.data.node.version !== data.node.version) return location.reload();
     S.data = data;
     if (more && slot) S[slot] = more;
     else if (more) S.tab[extra] = more;

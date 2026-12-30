@@ -1,0 +1,15 @@
+{
+  "name": "IT Tools",
+  "description": "Handy tools for developers",
+  "category": "Tools",
+  "icon": "tool",
+  "settings": [
+    {
+      "key": "WEB_PORT",
+      "type": "port",
+      "label": "Web port",
+      "default": 8087
+    }
+  ],
+  "port_setting": "WEB_PORT"
+}

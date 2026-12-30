@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise a running RexerOS server through its API.
 
-    REXEROS_PASSWORD=... tools/smoke.py https://192.168.1.50:8006 [vm] [container] [apps] [catalog] [v2]
+    REXEROS_PASSWORD=... tools/smoke.py https://192.168.1.50:8006 [vm] [container] [apps] [catalog] [v2] [devices]
 
 Everything it creates is removed again, except the app store VM.
 """
@@ -62,7 +62,7 @@ class Client:
 
     async def named(self, name):
         """The guest with this name; a new one takes a few seconds to be listed."""
-        for _ in range(15):
+        for _ in range(int(15 * PATIENCE)):
             for g in (await self.call("GET", "/overview"))["guests"]:
                 if g["name"] == name:
                     return g
@@ -349,6 +349,89 @@ async def test_v2(c):
     ok("destroyed the empty pool; its disks can be used again")
 
 
+async def reboot(c):
+    before = (await c.call("GET", "/overview"))["node"]["uptime"]
+    await c.call("POST", "/power", {"action": "reboot"})
+    for _ in range(int(150 * PATIENCE)):
+        await asyncio.sleep(1)
+        try:
+            async with asyncio.timeout(5):
+                await c.call("POST", "/login", {"user": "root", "password": os.environ["REXEROS_PASSWORD"]})
+                if (await c.call("GET", "/overview"))["node"]["uptime"] < before:
+                    return
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, AssertionError):
+            pass
+    raise AssertionError("the server did not come back")
+
+
+async def test_devices(c):
+    """Give a spare network card to a VM. Restarts the server. Needs the machine from test-iso.sh."""
+    async def state():
+        return (await c.call("GET", "/system"))["passthrough"]
+
+    if not (await state())["iommu"]:
+        await c.task((await c.call("POST", "/passthrough/iommu", {}))["task"], 120)
+        await reboot(c)
+        assert (await state())["iommu"], "the IOMMU is still off"
+        ok("turned the IOMMU on")
+    rows = (await state())["devices"]
+    card = next(d for d in rows if d["id"] == "8086:10d3")
+    assert not card["reserved"], "the card is still reserved from an earlier run"
+    busy = [d for d in rows if d["problem"]]
+    assert any("network" in d["problem"] for d in busy) and any("disk" in d["problem"] for d in busy), rows
+    for device in busy:
+        task = (await c.call("PUT", f"/passthrough/{device['address']}", {"reserve": True}))["task"]
+        try:
+            await c.task(task, 60)
+        except AssertionError as err:
+            assert "cannot be reserved" in str(err)
+        else:
+            raise AssertionError(f"reserved a device in use: {device}")
+    path = f"/passthrough/{card['address']}"
+    await c.task((await c.call("PUT", path, {"reserve": True}))["task"], 200)
+    spec = {"name": "smoke-pci", "firmware": "uefi", "cores": 1, "memory": 512, "disk": 1, "start": False}
+    vm = (await c.call("POST", "/vms", spec))["id"]
+    await c.call("PATCH", f"/vms/{vm}", {"pci": [card["address"]]}, expect=400)  # not before the restart
+    assert (await state())["restart"]
+    await reboot(c)
+    now = await state()
+    assert next(d for d in now["devices"] if d["address"] == card["address"])["ready"] and not now["restart"], now
+    ok("reserved a network card; the server released it at the restart, and kept the devices it needs")
+    await c.call("PATCH", f"/vms/{vm}", {"pci": [card["address"]]})
+    other = (await c.call("POST", "/vms", {**spec, "name": "smoke-pci2"}))["id"]
+    await c.guest(vm, lambda g: g["pci"] == [card["address"]], 15, "the device")
+    await c.call("PATCH", f"/vms/{other}", {"pci": [card["address"]]}, expect=400)
+    await c.call("DELETE", f"/vms/{other}")
+    await c.call("POST", f"/vms/{vm}/action", {"action": "start"})
+    await c.guest(vm, lambda g: g["status"] == "running", 30, "start")
+    # Listed only after the VM's firmware has numbered its devices.
+    look = f"virsh qemu-monitor-command {vm} --hmp 'info pci' | grep -i 8086:10d3"
+    seen = await sure(c, f"for i in $(seq 60); do {look} && exit 0; sleep 1; done; exit 1", 80)
+    ok(f"the VM runs with the card: {seen.strip()}")
+    await c.call("PATCH", f"/vms/{vm}", {"pci": []}, expect=400)  # it runs
+    await c.task((await c.call("POST", f"/vms/{vm}/snapshots", {"name": "live"}))["task"], 60)
+    await c.task((await c.call("POST", f"/vms/{vm}/backup", {"storage": "local"}))["task"], 120)
+    backup = next(b for b in (await c.call("GET", "/backups"))["backups"] if b["guest"] == vm)
+    await c.task((await c.call("POST", "/backups/restore", {"storage": "local", "name": backup["name"], "copy": True}))["task"], 120)
+    copy = await c.named("smoke-pci-copy")
+    assert copy["pci"] == []
+    await c.call("DELETE", f"/vms/{copy['id']}")
+    await c.call("DELETE", f"/backups/local/{backup['name']}")
+    ok("snapshot and backup work with the card in use, and a copy does not take it along")
+    try:
+        await c.task((await c.call("PUT", path, {"reserve": False}))["task"], 60)
+    except AssertionError as err:
+        assert "Remove the device from smoke-pci" in str(err)
+    else:
+        raise AssertionError("gave back a device that a VM uses")
+    await drop(c, "vms", vm)
+    await c.guest(vm, lambda g: g is None, 15, "deletion")
+    await c.task((await c.call("PUT", path, {"reserve": False}))["task"], 200)
+    await reboot(c)
+    assert next(d for d in (await state())["devices"] if d["address"] == card["address"])["driver"] == "e1000e"
+    ok("gave the card back to the server")
+
+
 async def test_apps(c):
     state = await c.call("GET", "/apps")
     if not state["vm"]:
@@ -386,17 +469,16 @@ async def test_catalog(c):
         try:
             await c.task((await c.call("POST", f"/apps/{name}/deploy", {}))["task"], 900)
             url = next(a for a in (await c.call("GET", "/apps"))["installed"] if a["id"] == name)["url"]
-            code = None
+            code = 0
             for _ in range(120):
-                try:
-                    async with c.http.get(url, timeout=aiohttp.ClientTimeout(total=10)) as reply:
-                        code = reply.status
-                        if code < 400:
-                            break
-                except (aiohttp.ClientError, asyncio.TimeoutError):
-                    pass
+                # curl copes with closed connections and redirects the way browsers do
+                proc = await asyncio.create_subprocess_exec("curl", "-skL", "-m", "10", "-o", "/dev/null", "-w", "%{http_code}",
+                                                            url, stdout=asyncio.subprocess.PIPE)
+                code = int((await proc.communicate())[0] or 0)
+                if 200 <= code < 400:
+                    break
                 await asyncio.sleep(2)
-            assert code and code < 400, f"{url} answered {code}"
+            assert 200 <= code < 400, f"{url} answered {code}"
             ok(f"{name} answered {code} after {time.monotonic() - begun:.0f}s")
         except AssertionError as err:
             bad.append(f"{name}: {err}")
@@ -426,7 +508,7 @@ async def main():
                     await c.call("POST", f"{base}/action", {"action": "stop"})
                 await c.guest(g["id"], lambda x: x["status"] == "stopped", 20, "stop")
                 await c.call("DELETE", base)
-        tests = {"vm": test_vm, "container": test_container, "apps": test_apps, "catalog": test_catalog, "v2": test_v2}
+        tests = {"vm": test_vm, "container": test_container, "apps": test_apps, "catalog": test_catalog, "v2": test_v2, "devices": test_devices}
         results = await asyncio.gather(*(tests[p](c) for p in PARTS), return_exceptions=True)
         bad = [f"{p}: {r!r}" for p, r in zip(PARTS, results) if r is not None]
         print("\n".join(["FAILED", *bad]) if bad else "ALL PASSED")

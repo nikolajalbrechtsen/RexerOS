@@ -1,0 +1,8 @@
+services:
+  actual:
+    image: actualbudget/actual-server:latest
+    restart: unless-stopped
+    ports: ["${WEB_PORT}:5006"]
+    environment: {ACTUAL_HTTPS_KEY: /tls/key.pem, ACTUAL_HTTPS_CERT: /tls/cert.pem}
+    volumes: ["data:/data", "./tls:/tls:ro"]
+volumes: {data: {}}

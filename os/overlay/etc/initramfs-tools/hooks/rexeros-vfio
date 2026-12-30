@@ -1,0 +1,8 @@
+#!/bin/sh
+# Take the list of reserved PCI devices and their driver into the initramfs.
+[ "$1" = prereqs ] && exit 0
+. /usr/share/initramfs-tools/hook-functions
+[ -s /etc/rexeros/passthrough.conf ] || exit 0
+mkdir -p "$DESTDIR/etc/rexeros"
+cp /etc/rexeros/passthrough.conf "$DESTDIR/etc/rexeros/passthrough.conf"
+manual_add_modules vfio-pci

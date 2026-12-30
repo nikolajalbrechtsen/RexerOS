@@ -1,0 +1,13 @@
+services:
+  webserver:
+    image: ghcr.io/paperless-ngx/paperless-ngx:latest
+    restart: unless-stopped
+    depends_on: [redis]
+    ports: ["${WEB_PORT}:8000"]
+    environment: {PAPERLESS_REDIS: "redis://redis:6379", PAPERLESS_SECRET_KEY: "${SECRET_KEY}", PAPERLESS_ADMIN_USER: admin, PAPERLESS_ADMIN_PASSWORD: "${ADMIN_PASSWORD}"}
+    volumes: ["data:/usr/src/paperless/data", "media:/usr/src/paperless/media", "./consume:/usr/src/paperless/consume"]
+  redis:
+    image: valkey/valkey:8-alpine
+    restart: unless-stopped
+    volumes: ["redis:/data"]
+volumes: {data: {}, media: {}, redis: {}}
